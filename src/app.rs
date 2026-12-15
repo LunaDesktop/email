@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use libluna_core::{Point, Rect, ThemeSettings};
@@ -378,6 +379,121 @@ pub enum Hit {
     Configure,
 }
 
+/// Jeden wiersz pickera załączników.
+#[derive(Debug, Clone)]
+pub struct AttachEntry {
+    pub path: PathBuf,
+    pub name: String,
+    pub is_dir: bool,
+}
+
+/// Modalny wybór plików do załączenia (przycisk „Attach”).
+#[derive(Debug, Clone)]
+pub struct AttachPicker {
+    pub dir: PathBuf,
+    pub entries: Vec<AttachEntry>,
+    pub selected: usize,
+    pub scroll: f64,
+    pub error: Option<String>,
+}
+
+impl AttachPicker {
+    pub fn new(dir: PathBuf) -> Self {
+        let mut picker = Self {
+            dir,
+            entries: Vec::new(),
+            selected: 0,
+            scroll: 0.0,
+            error: None,
+        };
+        picker.reload();
+        picker
+    }
+
+    /// Odczytuje zawartość katalogu: „..”, potem katalogi, na końcu pliki.
+    pub fn reload(&mut self) {
+        self.entries.clear();
+        self.selected = 0;
+        self.scroll = 0.0;
+        self.error = None;
+        if let Some(parent) = self.dir.parent() {
+            self.entries.push(AttachEntry {
+                path: parent.to_path_buf(),
+                name: "..".to_owned(),
+                is_dir: true,
+            });
+        }
+        let read = match std::fs::read_dir(&self.dir) {
+            Ok(read) => read,
+            Err(error) => {
+                self.error = Some(error.to_string());
+                return;
+            }
+        };
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        for entry in read.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                continue;
+            }
+            let item = AttachEntry {
+                path: entry.path(),
+                name,
+                is_dir: file_type.is_dir(),
+            };
+            if item.is_dir {
+                dirs.push(item);
+            } else if file_type.is_file() {
+                files.push(item);
+            }
+        }
+        dirs.sort_by_key(|item| item.name.to_lowercase());
+        files.sort_by_key(|item| item.name.to_lowercase());
+        self.entries.extend(dirs);
+        self.entries.extend(files);
+    }
+
+    /// Wchodzi do katalogu albo zwraca plik do załączenia.
+    pub fn activate(&mut self, index: usize) -> Option<PathBuf> {
+        let entry = self.entries.get(index)?.clone();
+        if entry.is_dir {
+            self.dir = entry.path;
+            self.reload();
+            None
+        } else {
+            Some(entry.path)
+        }
+    }
+
+    pub fn move_selection(&mut self, delta: isize, visible_rows: usize) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let last = self.entries.len() - 1;
+        let next = if delta < 0 {
+            self.selected.saturating_sub(delta.unsigned_abs())
+        } else {
+            (self.selected + delta as usize).min(last)
+        };
+        self.selected = next;
+        let row = visible_rows.max(1);
+        if self.selected < self.scroll as usize {
+            self.scroll = self.selected as f64;
+        } else if self.selected >= self.scroll as usize + row {
+            self.scroll = (self.selected + 1 - row) as f64;
+        }
+    }
+
+    pub fn clamp_scroll(&mut self, visible_rows: usize) {
+        let max = (self.entries.len() as f64 - visible_rows as f64).max(0.0);
+        self.scroll = self.scroll.clamp(0.0, max);
+    }
+}
+
 /// Stan aplikacji.
 pub struct App {
     pub store: AccountStore,
@@ -422,6 +538,8 @@ pub struct App {
     pub search_active: bool,
     pub compose: ComposeState,
     pub account_form: AccountForm,
+    /// Modalny wybór plików dla przycisku „Attach”.
+    pub attach_picker: Option<AttachPicker>,
 
     pub toast: Option<(String, Instant)>,
     pub hits: Vec<(Hit, Rect)>,
@@ -494,6 +612,7 @@ impl App {
             search_active: false,
             compose: ComposeState::default(),
             account_form: AccountForm::default(),
+            attach_picker: None,
             toast: None,
             hits: Vec::new(),
             pointer: None,
@@ -1306,6 +1425,33 @@ impl App {
         }
     }
 
+    /// Otwiera modalny wybór plików do załączenia (przycisk „Attach”).
+    ///
+    /// Opens the modal file picker used by the compose “Attach” button.
+    pub fn open_attach_picker(&mut self) {
+        let start = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        self.attach_picker = Some(AttachPicker::new(start));
+    }
+
+    /// Klik w wiersz pickera: katalog = wejście, plik = załącznik i zamknięcie.
+    pub fn attach_picker_activate(&mut self, index: usize) {
+        let Some(path) = self
+            .attach_picker
+            .as_mut()
+            .and_then(|picker| picker.activate(index))
+        else {
+            return;
+        };
+        self.attach_paths(&[path]);
+        self.attach_picker = None;
+    }
+
+    pub fn close_attach_picker(&mut self) {
+        self.attach_picker = None;
+    }
+
     /// Waliduje i wysyła szkic.
     pub fn send_compose(&mut self) {
         if self.compose.sending {
@@ -1454,6 +1600,22 @@ impl App {
 
     /// Ruch kursora; `vertical` tylko dla treści wiadomości.
     pub fn move_cursor(&mut self, dx: i32, dy: i32, shift: bool) {
+        // Formularz konta ma własne pola — wcześniej ten warunek zwracał
+        // natychmiast, więc strzałki w formularzu nie robiły nic.
+        //
+        // The account form has its own fields; the old guard returned early,
+        // so arrow keys did nothing there.
+        if self.view == View::Account {
+            let op = if dx < 0 {
+                CursorOp::Left
+            } else if dx > 0 {
+                CursorOp::Right
+            } else {
+                return;
+            };
+            self.account_cursor(op, shift);
+            return;
+        }
         if self.view != View::Compose && !self.search.is_focused() {
             return;
         }
@@ -1515,11 +1677,33 @@ impl App {
     }
 
     pub fn cursor_home(&mut self, shift: bool) {
+        if self.view == View::Account {
+            self.account_cursor(CursorOp::Home, shift);
+            return;
+        }
         self.cursor_op(self.current_cursor(), CursorOp::Home, shift);
     }
 
     pub fn cursor_end(&mut self, shift: bool) {
+        if self.view == View::Account {
+            self.account_cursor(CursorOp::End, shift);
+            return;
+        }
         self.cursor_op(self.current_cursor(), CursorOp::End, shift);
+    }
+
+    /// Ruch kursora w aktywnym polu formularza konta.
+    fn account_cursor(&mut self, op: CursorOp, shift: bool) {
+        match self.account_form.field {
+            AccountField::Email => cursor_entry(&mut self.account_form.email, op, shift),
+            AccountField::Display => cursor_entry(&mut self.account_form.display, op, shift),
+            AccountField::Login => cursor_entry(&mut self.account_form.login, op, shift),
+            AccountField::Password => cursor_password(&mut self.account_form.password, op, shift),
+            AccountField::ImapHost => cursor_entry(&mut self.account_form.imap_host, op, shift),
+            AccountField::ImapPort => cursor_entry(&mut self.account_form.imap_port, op, shift),
+            AccountField::SmtpHost => cursor_entry(&mut self.account_form.smtp_host, op, shift),
+            AccountField::SmtpPort => cursor_entry(&mut self.account_form.smtp_port, op, shift),
+        }
     }
 
     fn current_cursor(&self) -> EntryCursor {
@@ -1543,9 +1727,9 @@ impl App {
                 CursorOp::End => self.search.end_selecting(shift),
                 CursorOp::Up | CursorOp::Down => {}
             },
-            EntryCursor::To => cursor_entry(&mut self.compose.to, op),
-            EntryCursor::Cc => cursor_entry(&mut self.compose.cc, op),
-            EntryCursor::Subject => cursor_entry(&mut self.compose.subject, op),
+            EntryCursor::To => cursor_entry(&mut self.compose.to, op, shift),
+            EntryCursor::Cc => cursor_entry(&mut self.compose.cc, op, shift),
+            EntryCursor::Subject => cursor_entry(&mut self.compose.subject, op, shift),
             EntryCursor::Body => match op {
                 CursorOp::Left => self.compose.body.move_left_selecting(shift),
                 CursorOp::Right => self.compose.body.move_right_selecting(shift),
@@ -1851,12 +2035,22 @@ enum CursorOp {
     End,
 }
 
-fn cursor_entry(entry: &mut Entry, op: CursorOp) {
+fn cursor_entry(entry: &mut Entry, op: CursorOp, shift: bool) {
     match op {
-        CursorOp::Left => entry.move_left(),
-        CursorOp::Right => entry.move_right(),
-        CursorOp::Home => entry.home(),
-        CursorOp::End => entry.end(),
+        CursorOp::Left => entry.move_left_selecting(shift),
+        CursorOp::Right => entry.move_right_selecting(shift),
+        CursorOp::Home => entry.home_selecting(shift),
+        CursorOp::End => entry.end_selecting(shift),
+        CursorOp::Up | CursorOp::Down => {}
+    }
+}
+
+fn cursor_password(entry: &mut PasswordEntry, op: CursorOp, shift: bool) {
+    match op {
+        CursorOp::Left => entry.move_left_selecting(shift),
+        CursorOp::Right => entry.move_right_selecting(shift),
+        CursorOp::Home => entry.home_selecting(shift),
+        CursorOp::End => entry.end_selecting(shift),
         CursorOp::Up | CursorOp::Down => {}
     }
 }
@@ -2330,6 +2524,57 @@ mod tests {
         let mut app = App::demo();
         app.load_demo();
         app
+    }
+
+    fn picker_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "luna-mail-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("podkatalog")).unwrap();
+        std::fs::write(dir.join("raport.txt"), b"x").unwrap();
+        dir
+    }
+
+    #[test]
+    fn attach_picker_lists_dirs_first_and_navigates() {
+        let dir = picker_dir("picker-list");
+        let mut picker = AttachPicker::new(dir.clone());
+        let names: Vec<&str> = picker
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(names.first().copied(), Some(".."));
+        let dir_index = names.iter().position(|name| *name == "podkatalog").unwrap();
+        let file_index = names.iter().position(|name| *name == "raport.txt").unwrap();
+        assert!(dir_index < file_index, "katalogi przed plikami");
+        assert!(picker.activate(dir_index).is_none());
+        assert!(picker.dir.ends_with("podkatalog"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn picking_a_file_attaches_it_and_closes_the_dialog() {
+        let dir = picker_dir("picker-attach");
+        let mut app = app_with_demo();
+        app.view = View::Compose;
+        app.attach_picker = Some(AttachPicker::new(dir.clone()));
+        let index = app
+            .attach_picker
+            .as_ref()
+            .unwrap()
+            .entries
+            .iter()
+            .position(|entry| entry.name == "raport.txt")
+            .unwrap();
+        app.attach_picker_activate(index);
+        assert!(app.attach_picker.is_none());
+        assert_eq!(app.compose.attachments.len(), 1);
+        assert_eq!(app.compose.attachments[0].name, "raport.txt");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

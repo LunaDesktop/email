@@ -8,6 +8,7 @@
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use email::backend::{Backend, BackendBuilder};
 use email::envelope::flag::add::AddFlags;
@@ -26,6 +27,7 @@ use email::smtp::config::{SmtpAuthConfig, SmtpConfig};
 use email::smtp::SmtpContextBuilder;
 use email::tls::{Encryption as TlsEncryption, Tls};
 use email::{account::config::passwd::PasswordConfig, account::config::AccountConfig};
+use libluna_i18n::tr;
 use libluna_platform::WakeHandle;
 use secret::Secret;
 
@@ -34,6 +36,14 @@ use crate::model::{snippet, AttachmentInfo, FolderInfo, FolderKind, MessageBody,
 
 /// Ile wiadomości pobieramy na stronę listy.
 pub const PAGE_SIZE: usize = 50;
+
+/// Limit czasu na połączenie/sprawdzenie skrzynki.
+///
+/// Bez tego nieosiągalny serwer lub zablokowany port potrafi wisieć minutami,
+/// a UI pokazuje „łączenie…” bez błędu.
+///
+/// How long a connect/check-new command may take before the UI gets an error.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Co UI każe zrobić sieci.
 #[derive(Debug, Clone)]
@@ -152,7 +162,23 @@ impl MailWorker {
                 };
                 let mut session = Session::new(account);
                 while let Ok(command) = command_rx.recv() {
-                    let reply = runtime.block_on(session.handle(command));
+                    let timed = matches!(&command, Command::Connect | Command::CheckNew { .. });
+                    let reply = if timed {
+                        runtime.block_on(async {
+                            match tokio::time::timeout(CONNECT_TIMEOUT, session.handle(command))
+                                .await
+                            {
+                                Ok(reply) => reply,
+                                Err(_) => Some(Reply::Error {
+                                    context: "connect",
+                                    message: tr("Connection to the mail server timed out")
+                                        .to_owned(),
+                                }),
+                            }
+                        })
+                    } else {
+                        runtime.block_on(session.handle(command))
+                    };
                     if let Some(reply) = reply {
                         let _ = reply_tx.send(reply);
                     }
@@ -392,9 +418,13 @@ impl Session {
             };
         };
 
-        let text = match message.parsed() {
+        let mut text = match message.parsed() {
             Ok(parsed) => parsed
+                // Pusta część `text/plain` nie może blokować HTML-a.
+                //
+                // An empty text part must not hide the HTML alternative.
                 .body_text(0)
+                .filter(|text| !text.trim().is_empty())
                 .map(|text| text.into_owned())
                 .or_else(|| parsed.body_html(0).map(|html| html_to_text(&html)))
                 .unwrap_or_default(),
@@ -405,6 +435,18 @@ impl Session {
                 }
             }
         };
+
+        // Some senders label an HTML payload as `text/plain`; if the result
+        // still looks like a document, strip the tags instead of showing code.
+        //
+        // Niektórzy nadawcy oznaczają HTML jako `text/plain` — wtedy czyścimy
+        // znaczniki zamiast pokazywać kod.
+        if looks_like_html(&text) {
+            let converted = html_to_text(&text);
+            if !converted.trim().is_empty() {
+                text = converted;
+            }
+        }
 
         let attachments = match message.attachments() {
             Ok(attachments) => attachments
@@ -621,6 +663,20 @@ fn summaries(envelopes: impl Iterator<Item = email::envelope::Envelope>) -> Vec<
     items
 }
 
+/// Czy tekst wygląda na dokument HTML (a nie zwykły tekst z `<`).
+///
+/// Detects a real HTML payload, not prose that happens to contain `<`.
+fn looks_like_html(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("</p>")
+        || lower.contains("</div>")
+        || lower.contains("</body>")
+        || lower.contains("</html>")
+        || lower.contains("</table>")
+        || lower.contains("</span>")
+        || lower.trim_start().starts_with("<!doctype html")
+}
+
 /// Zamienia HTML na czytelny tekst, bez zewnętrznego parsera.
 ///
 /// To nie jest renderer: usuwamy znaczniki, zostawiamy łamanie akapitów.
@@ -657,6 +713,14 @@ fn html_to_text(html: &str) -> String {
                 skip_until = Some("</style>");
             } else if tag.starts_with("<head") {
                 skip_until = Some("</head>");
+            } else if tag.starts_with("<li") {
+                // Punkty listy: HTML ma je jako znaczniki, a tekst ma je pokazać.
+                //
+                // HTML list items become visible bullets in the plain-text view.
+                if !out.ends_with('\n') && !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str("• ");
             } else if tag.starts_with("<br")
                 || tag.starts_with("</p")
                 || tag.starts_with("</div")
@@ -701,7 +765,10 @@ fn html_to_text(html: &str) -> String {
         index += ch.len_utf8();
     }
 
-    // Sprzątanie: maksymalnie dwie puste linie pod rząd.
+    // Sprzątanie: maksymalnie dwie puste linie pod rząd, bez ogonów spacji
+    // i bez wielokrotnych spacji z HTML-a.
+    //
+    // Cleanup: at most two blank lines, no trailing spaces, collapsed HTML runs.
     let mut cleaned = String::with_capacity(out.len());
     let mut blank_run = 0;
     for line in out.lines() {
@@ -714,8 +781,13 @@ fn html_to_text(html: &str) -> String {
         } else {
             blank_run = 0;
         }
-        cleaned.push_str(line);
-        cleaned.push('\n');
+        if line.trim().is_empty() {
+            cleaned.push('\n');
+        } else {
+            let compact = line.split_whitespace().collect::<Vec<_>>().join(" ");
+            cleaned.push_str(&compact);
+            cleaned.push('\n');
+        }
     }
     cleaned.trim().to_owned()
 }
@@ -743,9 +815,24 @@ mod tests {
     }
 
     #[test]
+    fn mislabeled_html_is_detected() {
+        assert!(looks_like_html("<html><body><p>Hi</p></body></html>"));
+        assert!(looks_like_html("<div>Hello</div>"));
+        assert!(!looks_like_html("koszt < 10 zł i > 5 zł"));
+        assert!(!looks_like_html("plain text"));
+    }
+
+    #[test]
     fn html_entities_are_decoded() {
         let text = html_to_text("<p>a &amp; b &lt; c &nbsp; d</p>");
         assert!(text.contains("a & b < c"));
+    }
+
+    #[test]
+    fn list_items_become_bullets_and_spaces_are_compact() {
+        let text = html_to_text("<ul><li>pierwszy</li><li>drugi   punkt</li></ul>");
+        assert!(text.contains("• pierwszy"), "{text}");
+        assert!(text.contains("• drugi punkt"), "{text}");
     }
 
     #[test]

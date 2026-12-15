@@ -21,7 +21,12 @@ impl FolderKind {
     /// Rozpoznaje folder po nazwie (IMAP bywa różny: `Sent`, `Sent Items`…).
     pub fn detect(name: &str) -> Self {
         let lower = name.to_lowercase();
-        if lower.contains("inbox") || lower.contains("przychodz") {
+        // `INBOX` jest specjalny i nazywa się dokładnie tak. Jego podfoldery
+        // (`INBOX.spam`, `INBOX.Sent`) nie są skrzynką odbiorczą — inaczej
+        // aplikacja otwierała spam zamiast poczty.
+        //
+        // IMAP's inbox is exactly `INBOX`; children like `INBOX.spam` are not.
+        if lower == "inbox" || lower == "odebrane" || lower.starts_with("przychodz") {
             Self::Inbox
         } else if lower.contains("sent") || lower.contains("wysłane") {
             Self::Sent
@@ -409,6 +414,17 @@ mod tests {
             parsed,
             vec!["ania@example.org", "bob@example.org", "Cytryn"]
         );
+    }
+
+    #[test]
+    fn imap_inbox_children_are_not_the_inbox() {
+        assert_eq!(FolderKind::detect("INBOX"), FolderKind::Inbox);
+        assert_eq!(FolderKind::detect("inbox"), FolderKind::Inbox);
+        assert_eq!(FolderKind::detect("Przychodzące"), FolderKind::Inbox);
+        // Serwery z namespace `INBOX` mają np. `INBOX.spam` i `INBOX.Sent`.
+        assert_eq!(FolderKind::detect("INBOX.spam"), FolderKind::Custom);
+        assert_eq!(FolderKind::detect("INBOX.Sent"), FolderKind::Sent);
+        assert_eq!(FolderKind::detect("Sent"), FolderKind::Sent);
     }
 
     #[test]

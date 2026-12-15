@@ -12,8 +12,8 @@ use libluna_core::{
 use libluna_i18n::{tr, tr_args};
 use libluna_render::{Scene, TextEngine};
 use libluna_widgets::{
-    paint_icon, paint_icon_themed, wrap_text, Avatar, Button, ButtonVariant, ControlsSide,
-    HeaderBar, IconName, PaintCtx, WindowControl,
+    hover_fill, paint_icon, paint_icon_themed, wrap_text, Avatar, Button, ButtonVariant,
+    ControlsSide, HeaderBar, IconName, PaintCtx, WindowControl,
 };
 
 use crate::app::{sender_initials, AccountField, App, ComposeField, Hit, View};
@@ -22,6 +22,8 @@ use crate::model::{format_full_date, format_when, FolderKind};
 /// Wysokość wiersza listy wiadomości (wspólna z przewijaniem i trafieniami).
 pub const MESSAGE_ROW_HEIGHT: f64 = 74.0;
 const FOLDER_ROW_HEIGHT: f64 = 34.0;
+/// Wysokość wiersza w modalu wyboru załączników.
+const ATTACH_ROW: f64 = 26.0;
 const SIDEBAR_WIDTH: f64 = 220.0;
 const FOOTER_HEIGHT: f64 = 26.0;
 const BUTTON: f64 = 28.0;
@@ -199,6 +201,9 @@ pub fn paint(app: &mut App, scene: &mut Scene, size: Size, theme: &Theme, text: 
         }
     }
     paint_toast(app, &mut ctx, size);
+    if app.attach_picker.is_some() {
+        paint_attach_picker(app, &mut ctx, size);
+    }
 }
 
 fn menu_panel(app: &App, anchor: Rect, size: Size, theme: &Theme, text: &TextEngine) -> Rect {
@@ -789,13 +794,17 @@ fn paint_preview(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, _size: Size) {
     let mut line_y = body_rect.y() - app.body_scroll;
     for line in &lines {
         if line_y + line_height >= body_rect.y() && line_y <= body_rect.bottom() {
+            // Linie cytowane (`> …`) przygaszamy i wcinamy lekkim paskiem.
+            //
+            // Quoted lines (`> …`) are dimmed; keeps long threads readable.
+            let quoted = line.trim_start().starts_with('>');
             ctx.label_left(
                 body_rect.x(),
                 line_y + line_height * 0.5,
                 line,
                 body_size,
                 weight::NORMAL,
-                colors.text,
+                if quoted { colors.dim_text } else { colors.text },
             );
         }
         line_y += line_height;
@@ -1338,6 +1347,214 @@ fn centered_card(content: Rect, size: Size, max_width: f64, margin: f64) -> Rect
     )
 }
 
+// ——— wybór załączników ———
+
+fn attach_panel(size: Size) -> Rect {
+    let width = (size.width - 80.0).clamp(300.0, 560.0);
+    let height = (size.height - 120.0).clamp(240.0, 460.0);
+    Rect::from_xywh(
+        (size.width - width) / 2.0,
+        (size.height - height) / 2.0,
+        width,
+        height,
+    )
+}
+
+fn attach_list_rect(panel: Rect) -> Rect {
+    // Tytuł 34 px, ścieżka 22 px, stopka 38 px.
+    Rect::from_xywh(
+        panel.x() + 12.0,
+        panel.y() + 56.0,
+        (panel.width() - 24.0).max(0.0),
+        (panel.height() - 56.0 - 38.0).max(0.0),
+    )
+}
+
+fn attach_rows(panel: Rect) -> usize {
+    (attach_list_rect(panel).height() / ATTACH_ROW)
+        .floor()
+        .max(1.0) as usize
+}
+
+fn attach_index_at(app: &App, panel: Rect, point: Point) -> Option<usize> {
+    let list = attach_list_rect(panel);
+    if !list.contains(point) {
+        return None;
+    }
+    let picker = app.attach_picker.as_ref()?;
+    let row = ((point.y - list.y()) / ATTACH_ROW).floor().max(0.0) as usize;
+    let index = picker.scroll as usize + row;
+    (index < picker.entries.len()).then_some(index)
+}
+
+fn paint_attach_picker(app: &App, ctx: &mut PaintCtx, size: Size) {
+    let Some(picker) = &app.attach_picker else {
+        return;
+    };
+    let colors = ctx.theme.colors;
+    // Przygaszenie treści pod modalem.
+    ctx.scene
+        .fill_rect(Rect::from_size(size), colors.window_bg.scale_alpha(0.55));
+    let panel = attach_panel(size);
+    ctx.scene
+        .fill_rounded_rect(panel, ctx.theme.radius.medium, colors.card_bg);
+    ctx.scene
+        .stroke_rounded_rect(panel, ctx.theme.radius.medium, 1.0, colors.border);
+
+    let body = ctx.theme.typography.body.size;
+    let caption = ctx.theme.typography.caption.size;
+    ctx.label_left(
+        panel.x() + 16.0,
+        panel.y() + 20.0,
+        &tr("Attach files"),
+        body,
+        weight::BOLD,
+        colors.text,
+    );
+    let path = picker.dir.display().to_string();
+    ctx.label_left_fit(
+        panel.x() + 16.0,
+        panel.y() + 42.0,
+        &path,
+        caption,
+        weight::NORMAL,
+        colors.dim_text,
+        (panel.width() - 32.0).max(0.0),
+    );
+
+    let list = attach_list_rect(panel);
+    ctx.scene.push_clip(list);
+    let first = picker.scroll as usize;
+    for (index, entry) in picker.entries.iter().enumerate().skip(first) {
+        let y = list.y() + (index - first) as f64 * ATTACH_ROW;
+        if y + ATTACH_ROW < list.y() || y > list.bottom() {
+            continue;
+        }
+        let row = Rect::from_xywh(list.x(), y, list.width(), ATTACH_ROW);
+        if picker.selected == index {
+            ctx.scene
+                .fill_rounded_rect(row, ctx.theme.radius.small, hover_fill(ctx.theme));
+        }
+        let icon = Rect::from_xywh(row.x() + 6.0, row.y() + 5.0, 16.0, 16.0);
+        paint_icon(
+            ctx,
+            if entry.is_dir {
+                IconName::Files
+            } else {
+                IconName::Document
+            },
+            icon,
+            if entry.is_dir {
+                colors.accent
+            } else {
+                colors.dim_text
+            },
+        );
+        ctx.label_left_fit(
+            row.x() + 30.0,
+            row.center().y,
+            &entry.name,
+            caption,
+            weight::NORMAL,
+            colors.text,
+            (row.width() - 38.0).max(0.0),
+        );
+    }
+    ctx.scene.pop_clip();
+
+    let hint = match &picker.error {
+        Some(error) => error.clone(),
+        None => tr("Click a file to attach · Esc to close"),
+    };
+    ctx.label_left_fit(
+        panel.x() + 16.0,
+        panel.bottom() - 19.0,
+        &hint,
+        caption,
+        weight::NORMAL,
+        if picker.error.is_some() {
+            colors.error
+        } else {
+            colors.dim_text
+        },
+        (panel.width() - 32.0).max(0.0),
+    );
+}
+
+/// Modal wyboru załączników przechwytuje wejście; `true` = zdarzenie zużyte.
+fn handle_attach_picker(app: &mut App, event: &Event, size: Size) -> bool {
+    if app.attach_picker.is_none() {
+        return false;
+    }
+    let panel = attach_panel(size);
+    let list = attach_list_rect(panel);
+    match event {
+        Event::PointerMotion { position, .. } => {
+            app.pointer = Some(*position);
+            if let Some(index) = attach_index_at(app, panel, *position) {
+                if let Some(picker) = app.attach_picker.as_mut() {
+                    picker.selected = index;
+                }
+            }
+            true
+        }
+        Event::PointerButton(button)
+            if button.button == PointerButton::Left && button.state == ButtonState::Pressed =>
+        {
+            if let Some(index) = attach_index_at(app, panel, button.position) {
+                app.attach_picker_activate(index);
+            } else if !panel.contains(button.position) {
+                app.close_attach_picker();
+            }
+            true
+        }
+        Event::Scroll(scroll) => {
+            if list.contains(scroll.position) {
+                let rows = attach_rows(panel);
+                if let Some(picker) = app.attach_picker.as_mut() {
+                    picker.scroll += scroll.dy / ATTACH_ROW;
+                    picker.clamp_scroll(rows);
+                }
+            }
+            true
+        }
+        Event::Key(key) if key.state == ButtonState::Pressed => {
+            let rows = attach_rows(panel);
+            match key.keysym {
+                KEY_ESCAPE => app.close_attach_picker(),
+                KEY_UP => {
+                    if let Some(picker) = app.attach_picker.as_mut() {
+                        picker.move_selection(-1, rows);
+                    }
+                }
+                KEY_DOWN => {
+                    if let Some(picker) = app.attach_picker.as_mut() {
+                        picker.move_selection(1, rows);
+                    }
+                }
+                KEY_PAGE_UP => {
+                    if let Some(picker) = app.attach_picker.as_mut() {
+                        picker.move_selection(-(rows as isize), rows);
+                    }
+                }
+                KEY_PAGE_DOWN => {
+                    if let Some(picker) = app.attach_picker.as_mut() {
+                        picker.move_selection(rows as isize, rows);
+                    }
+                }
+                KEY_RETURN | KEY_KP_ENTER => {
+                    if let Some(index) = app.attach_picker.as_ref().map(|picker| picker.selected) {
+                        app.attach_picker_activate(index);
+                    }
+                }
+                _ => {}
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 // ——— obsługa zdarzeń ———
 
 /// Obsługuje wszystkie zdarzenia klatki.
@@ -1350,10 +1567,17 @@ pub fn handle_events(
 ) {
     let lay = layout(app, size, theme);
     for event in events {
+        // Modal wyboru załączników ma pierwszeństwo przed resztą okna.
+        if handle_attach_picker(app, event, size) {
+            continue;
+        }
         match event {
             Event::Scroll(scroll) => handle_scroll(app, scroll.dy, scroll.position, &lay),
             Event::PointerMotion { position, .. } => {
                 app.pointer = Some(*position);
+                if app.search.take_window_drag(*position, 5.0) {
+                    app.pending_move = true;
+                }
                 let bar = HeaderBar::new().controls(ControlsSide::Right);
                 app.controls_hover = bar.control_at(lay.header, theme, *position);
                 if app.menu_button.is_open() {
@@ -1376,6 +1600,7 @@ pub fn handle_events(
             Event::PointerButton(button)
                 if button.button == PointerButton::Left && button.state == ButtonState::Pressed =>
             {
+                app.search.cancel_drag();
                 handle_click(
                     app,
                     button.position,
@@ -1386,8 +1611,24 @@ pub fn handle_events(
                     button.modifiers.shift,
                 );
             }
+            Event::PointerButton(button) if button.state == ButtonState::Released => {
+                app.search.cancel_drag();
+            }
             Event::Key(key) if key.state == ButtonState::Pressed => {
                 handle_key(app, key, theme, text);
+                // libLuna dostarcza znaki w `KeyEvent.text` (nie `Event::Text`).
+                // Bez tego pisanie w formularzu konta i w wiadomości nie działa,
+                // a przytrzymany klawisz nie powtarza znaku.
+                //
+                // libLuna delivers characters in `KeyEvent.text` (not
+                // `Event::Text`); without this, typing and key repeat die.
+                if !key.modifiers.ctrl && !key.modifiers.logo {
+                    if let Some(inserted) = &key.text {
+                        if !inserted.is_empty() && !inserted.chars().any(char::is_control) {
+                            handle_text(app, inserted);
+                        }
+                    }
+                }
             }
             Event::Text(typed) => handle_text(app, typed),
             Event::Paste(text) => {
@@ -1417,11 +1658,14 @@ fn handle_scroll(app: &mut App, dy: f64, position: Point, lay: &Layout) {
     match app.view {
         View::Mail => {
             if lay.list.contains(position) {
-                app.list_scroll -= dy;
+                // Dodatnie `dy` = rolka w dół → treść przewija się w dół.
+                //
+                // Positive `dy` means wheel-down → content scrolls down.
+                app.list_scroll += dy;
                 app.clamp_list_scroll();
             } else if lay.preview.contains(position) {
                 // Górna granica jest pilnowana przy rysowaniu (treść bywa długa).
-                app.body_scroll = (app.body_scroll - dy).max(0.0);
+                app.body_scroll = (app.body_scroll + dy).max(0.0);
             }
         }
         View::Compose => {
@@ -1538,6 +1782,8 @@ fn handle_click(
                 app.search
                     .place_cursor(field, theme, text, position, extend_selection);
                 app.search.set_focused(true);
+                // Klik zostaje klikiem; ruch powyżej progu przesuwa okno.
+                app.search.begin_drag(position);
                 return;
             }
         }
@@ -1621,7 +1867,7 @@ fn handle_click(
             }
             Hit::ComposeSend => app.send_compose(),
             Hit::ComposeCancel => app.close_compose(),
-            Hit::ComposeAttach => app.notify(tr("Drag files into the window to attach them")),
+            Hit::ComposeAttach => app.open_attach_picker(),
             Hit::AccountField(field) => {
                 app.account_form.field = field;
                 app.account_form.confirm_remove = false;
@@ -2107,6 +2353,84 @@ mod tests {
             &text,
         );
         assert!(app.compose.body.text().contains("Treść wklejona"));
+    }
+
+    #[test]
+    fn account_form_arrow_keys_move_the_caret() {
+        let (mut app, theme) = setup();
+        let size = Size::new(1080.0, 720.0);
+        let text = TextEngine::system();
+        app.open_account_settings();
+        app.account_form.field = AccountField::Email;
+        app.account_form.focus();
+        app.account_form.email.set_text("abcdef");
+
+        let key = |keysym| KeyEvent {
+            keysym,
+            keycode: 0,
+            text: None,
+            state: ButtonState::Pressed,
+            modifiers: libluna_core::Modifiers::NONE,
+            repeat: false,
+        };
+        // Wcześniej `move_cursor` zwracał wcześnie dla formularza konta.
+        handle_events(&mut app, &[Event::Key(key(KEY_LEFT))], size, &theme, &text);
+        app.insert_text("X");
+        assert_eq!(app.account_form.email.text(), "abcdeXf");
+
+        handle_events(&mut app, &[Event::Key(key(KEY_HOME))], size, &theme, &text);
+        app.insert_text("H");
+        assert_eq!(app.account_form.email.text(), "HabcdeXf");
+
+        handle_events(&mut app, &[Event::Key(key(KEY_END))], size, &theme, &text);
+        app.insert_text("E");
+        assert_eq!(app.account_form.email.text(), "HabcdeXfE");
+    }
+
+    #[test]
+    fn account_form_typing_and_repeat_use_key_text() {
+        let (mut app, theme) = setup();
+        let size = Size::new(1080.0, 720.0);
+        let text = TextEngine::system();
+        app.open_account_settings();
+        app.account_form.field = AccountField::Email;
+        app.account_form.focus();
+        app.account_form.email.set_text("");
+
+        let typed = |ch: &str, repeat: bool| KeyEvent {
+            keysym: ch.chars().next().unwrap_or_default() as u32,
+            keycode: 0,
+            text: Some(ch.to_owned()),
+            state: ButtonState::Pressed,
+            modifiers: libluna_core::Modifiers::NONE,
+            repeat,
+        };
+        handle_events(
+            &mut app,
+            &[Event::Key(typed("a", false))],
+            size,
+            &theme,
+            &text,
+        );
+        handle_events(
+            &mut app,
+            &[Event::Key(typed("a", true))],
+            size,
+            &theme,
+            &text,
+        );
+        assert_eq!(app.account_form.email.text(), "aa", "powtarzanie liter");
+
+        let backspace = KeyEvent {
+            keysym: KEY_BACKSPACE,
+            keycode: 0,
+            text: None,
+            state: ButtonState::Pressed,
+            modifiers: libluna_core::Modifiers::NONE,
+            repeat: true,
+        };
+        handle_events(&mut app, &[Event::Key(backspace)], size, &theme, &text);
+        assert_eq!(app.account_form.email.text(), "a", "powtarzany Backspace");
     }
 
     #[test]
