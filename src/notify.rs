@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use libluna_i18n::{tr, tr_args};
+use libluna_i18n::LunaI18n;
 use zbus::zvariant::Value;
 
 const APP_NAME: &str = "Luna Mail";
@@ -22,11 +22,11 @@ const BODY_LIMIT: usize = 160;
 ///
 /// `latest` to `(nadawca, temat)` najnowszej wiadomości — pokazujemy je, żeby
 /// użytkownik wiedział, czy warto przełączyć się do klienta.
-pub fn new_mail(count: usize, latest: Option<(&str, &str)>) {
+pub fn new_mail(count: usize, latest: Option<(&str, &str)>, i18n: &LunaI18n) {
     let summary = if count == 1 {
-        tr("New message")
+        i18n.tr("New message").to_owned()
     } else {
-        tr_args("{n} new messages", &[("n", &count.to_string())])
+        i18n.tr_args("{n} new messages", &[("n", &count.to_string())])
     };
     let body = match latest {
         Some((sender, subject)) => {
@@ -40,25 +40,31 @@ pub fn new_mail(count: usize, latest: Option<(&str, &str)>) {
                 format!("{sender}: {subject}")
             }
         }
-        None => tr("Open Luna Mail to read it"),
+        None => i18n.tr("Open Luna Mail to read it").to_owned(),
     };
-    send(summary, body, 8000, false);
+    let open_label = i18n.tr("Open Luna Mail").to_owned();
+    send(summary, body, open_label, 8000, false);
 }
 
 /// Wysyła powiadomienie bez blokowania UI.
-fn send(summary: String, body: String, timeout_ms: i32, critical: bool) {
+fn send(summary: String, body: String, open_label: String, timeout_ms: i32, critical: bool) {
     std::thread::spawn(move || {
-        if let Err(error) = send_blocking(&summary, &body, timeout_ms, critical) {
+        if let Err(error) = send_blocking(&summary, &body, &open_label, timeout_ms, critical) {
             eprintln!("luna-email: nie udało się wysłać powiadomienia: {error}");
         }
     });
 }
 
-fn send_blocking(summary: &str, body: &str, timeout_ms: i32, critical: bool) -> Result<(), String> {
+fn send_blocking(
+    summary: &str,
+    body: &str,
+    open_label: &str,
+    timeout_ms: i32,
+    critical: bool,
+) -> Result<(), String> {
     let connection =
         zbus::blocking::Connection::session().map_err(|error| format!("D-Bus: {error}"))?;
-    let open_label = tr("Open Luna Mail");
-    let actions: Vec<&str> = vec!["default", open_label.as_str()];
+    let actions: Vec<&str> = vec!["default", open_label];
     let urgency: u8 = if critical { 2 } else { 1 };
     let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
     hints.insert("desktop-entry", Value::from(DESKTOP_ENTRY));

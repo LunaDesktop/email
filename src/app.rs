@@ -5,13 +5,18 @@
 //! na wbudowanych danych demonstracyjnych — dzięki temu da się ją uruchomić
 //! i obejrzeć bez serwera poczty.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use libluna_render::ImageData;
+
 use libluna_core::{Point, Rect, ThemeSettings};
-use libluna_i18n::{load_catalogs_from_dirs, preferred_locale, set_locale, tr, tr_args};
+use libluna_i18n::LunaI18n;
 use libluna_platform::{run as run_app, AppConfig, Frame, WakeHandle};
 use libluna_widgets::{
     Entry, Menu, MenuButton, MenuEntry, PasswordEntry, SearchEntry, TextView, WindowControl,
@@ -97,6 +102,7 @@ impl AccountField {
 pub enum ComposeField {
     To,
     Cc,
+    Bcc,
     Subject,
     Body,
 }
@@ -105,7 +111,8 @@ impl ComposeField {
     pub fn next(self) -> Self {
         match self {
             Self::To => Self::Cc,
-            Self::Cc => Self::Subject,
+            Self::Cc => Self::Bcc,
+            Self::Bcc => Self::Subject,
             Self::Subject => Self::Body,
             Self::Body => Self::To,
         }
@@ -115,7 +122,8 @@ impl ComposeField {
         match self {
             Self::To => Self::Body,
             Self::Cc => Self::To,
-            Self::Subject => Self::Cc,
+            Self::Bcc => Self::Cc,
+            Self::Subject => Self::Bcc,
             Self::Body => Self::Subject,
         }
     }
@@ -125,6 +133,7 @@ impl ComposeField {
 pub struct ComposeState {
     pub to: Entry,
     pub cc: Entry,
+    pub bcc: Entry,
     pub subject: Entry,
     pub body: TextView,
     pub field: ComposeField,
@@ -138,11 +147,18 @@ pub struct ComposeState {
 
 impl Default for ComposeState {
     fn default() -> Self {
+        Self::new(&crate::i18n::new("en"))
+    }
+}
+
+impl ComposeState {
+    pub fn new(i18n: &LunaI18n) -> Self {
         Self {
-            to: Entry::new(tr("Recipient address")),
-            cc: Entry::new(tr("Copy to (optional)")),
-            subject: Entry::new(tr("Subject")),
-            body: TextView::new(tr("Write your message…")),
+            to: Entry::new(i18n.tr("Recipient address").to_owned()),
+            cc: Entry::new(i18n.tr("Copy to (optional)").to_owned()),
+            bcc: Entry::new(i18n.tr("Hidden copy (optional)").to_owned()),
+            subject: Entry::new(i18n.tr("Subject").to_owned()),
+            body: TextView::new(i18n.tr("Write your message…").to_owned()),
             field: ComposeField::To,
             attachments: Vec::new(),
             in_reply_to: None,
@@ -150,13 +166,12 @@ impl Default for ComposeState {
             sending: false,
         }
     }
-}
 
-impl ComposeState {
     /// Czyści wszystko po wysłaniu albo anulowaniu.
     pub fn reset(&mut self) {
         self.to.clear();
         self.cc.clear();
+        self.bcc.clear();
         self.subject.clear();
         self.body.clear();
         self.attachments.clear();
@@ -171,6 +186,7 @@ impl ComposeState {
     pub fn focus(&mut self) {
         self.to.set_focused(self.field == ComposeField::To);
         self.cc.set_focused(self.field == ComposeField::Cc);
+        self.bcc.set_focused(self.field == ComposeField::Bcc);
         self.subject
             .set_focused(self.field == ComposeField::Subject);
         self.body.set_focused(self.field == ComposeField::Body);
@@ -180,6 +196,7 @@ impl ComposeState {
     pub fn is_empty(&self) -> bool {
         self.to.is_empty()
             && self.cc.is_empty()
+            && self.bcc.is_empty()
             && self.subject.is_empty()
             && self.body.is_empty()
             && self.attachments.is_empty()
@@ -206,15 +223,30 @@ pub struct AccountForm {
     pub message: Option<String>,
     /// Drugie kliknięcie „Usuń konto” potwierdza operację.
     pub confirm_remove: bool,
+    i18n: Rc<RefCell<LunaI18n>>,
 }
 
 impl Default for AccountForm {
     fn default() -> Self {
+        Self::with_i18n(Rc::new(RefCell::new(crate::i18n::new("en"))))
+    }
+}
+
+impl AccountForm {
+    pub fn with_i18n(i18n: Rc<RefCell<LunaI18n>>) -> Self {
+        let (display, login, password) = {
+            let i18n = i18n.borrow();
+            (
+                i18n.tr("Your name").to_owned(),
+                i18n.tr("Login (usually the address)").to_owned(),
+                i18n.tr("Password or app password").to_owned(),
+            )
+        };
         Self {
             email: Entry::new("ala@example.org"),
-            display: Entry::new(tr("Your name")),
-            login: Entry::new(tr("Login (usually the address)")),
-            password: PasswordEntry::new(tr("Password or app password")),
+            display: Entry::new(display),
+            login: Entry::new(login),
+            password: PasswordEntry::new(password),
             imap_host: Entry::new("imap.example.org"),
             imap_port: Entry::new("993"),
             smtp_host: Entry::new("smtp.example.org"),
@@ -222,11 +254,9 @@ impl Default for AccountForm {
             field: AccountField::Email,
             message: None,
             confirm_remove: false,
+            i18n,
         }
     }
-}
-
-impl AccountForm {
     pub fn focus(&mut self) {
         self.email.set_focused(self.field == AccountField::Email);
         self.display
@@ -278,7 +308,8 @@ impl AccountForm {
     pub fn detect(&mut self) {
         let email = self.email.text().trim();
         if email.is_empty() {
-            self.message = Some(tr("Enter your address first").to_owned());
+            let message = self.i18n.borrow().tr("Enter your address first").to_owned();
+            self.message = Some(message);
             return;
         }
         let preset = Preset::for_email(email);
@@ -289,7 +320,8 @@ impl AccountForm {
         if self.login.is_empty() {
             self.login.set_text(email.to_owned());
         }
-        self.message = Some(tr("Server settings detected").to_owned());
+        let message = self.i18n.borrow().tr("Server settings detected").to_owned();
+        self.message = Some(message);
     }
 
     /// Buduje konto z formularza (albo błąd do pokazania).
@@ -376,6 +408,7 @@ pub enum Hit {
     RetryConnect,
     Reply,
     Forward,
+    LoadImages,
     Configure,
 }
 
@@ -494,8 +527,21 @@ impl AttachPicker {
     }
 }
 
+/// Akcja menu kontekstowego wiadomości (mapowana na indeks pozycji menu).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MessageMenuAction {
+    Reply,
+    Forward,
+    ToggleRead,
+    ToggleStar,
+    Archive,
+    Restore,
+    Delete,
+}
+
 /// Stan aplikacji.
 pub struct App {
+    i18n: Rc<RefCell<LunaI18n>>,
     pub store: AccountStore,
     pub worker: Option<MailWorker>,
     /// Brak kont = dane demonstracyjne.
@@ -510,6 +556,10 @@ pub struct App {
     /// Menu kont w pasku bocznym.
     pub account_menu_open: bool,
     pub account_menu: Menu,
+    /// Menu kontekstowe wiadomości (PPM na wierszu listy).
+    pub context_menu: Menu,
+    pub context_menu_pos: Option<Point>,
+    context_actions: Vec<Option<MessageMenuAction>>,
 
     /// Id wiadomości z początku skrzynki — punkt odniesienia dla powiadomień.
     pub inbox_baseline: Option<HashSet<String>>,
@@ -524,12 +574,25 @@ pub struct App {
     pub selected: usize,
     pub list_scroll: f64,
     pub list_viewport: f64,
+    /// Stan gestu przesunięcia wiadomości na liście (poziomy scroll gładzika).
+    pub swipe_dx: f64,
+    pub swipe_row: Option<usize>,
+    pub swipe_at: Option<Instant>,
+    pub swipe_cooldown_until: Option<Instant>,
 
     pub open_id: Option<String>,
     pub open_body: Option<MessageBody>,
     pub body_loading: bool,
     pub body_scroll: f64,
     pub body_viewport: f64,
+    /// Wiadomości, w których użytkownik zgodził się na pobranie zdalnych obrazów.
+    pub images_allowed: HashSet<String>,
+    /// Zdekodowane obrazy zdalne (adres URL → obraz).
+    pub image_cache: HashMap<String, Arc<ImageData>>,
+    /// Trwa pobieranie zdalnych obrazów.
+    pub images_loading: bool,
+    image_rx: Option<std::sync::mpsc::Receiver<crate::images::ImageReply>>,
+    pending_images: Vec<String>,
     /// Szerokość treści edytora (bez paddingu) — do ruchu po wierszach wizualnych.
     pub compose_body_width: f64,
 
@@ -543,6 +606,8 @@ pub struct App {
 
     pub toast: Option<(String, Instant)>,
     pub hits: Vec<(Hit, Rect)>,
+    /// Klikalne fragmenty linków w podglądzie wiadomości (prostokąt, adres).
+    pub body_links: Vec<(Rect, String)>,
     pub pointer: Option<Point>,
     pub controls_hover: Option<WindowControl>,
     pub sidebar_visible: bool,
@@ -565,22 +630,42 @@ pub struct App {
 impl App {
     /// Start: konta z pliku albo dane demo.
     pub fn launch() -> Self {
-        Self::with_store(AccountStore::load(), None)
+        Self::launch_with_i18n(Rc::new(RefCell::new(crate::i18n::new("en"))), None)
     }
 
     /// Start z gotowym szkicem (mailto / argumenty wiersza poleceń).
     pub fn launch_with(request: ComposeRequest) -> Self {
-        Self::with_store(AccountStore::load(), Some(request))
+        Self::launch_with_i18n(Rc::new(RefCell::new(crate::i18n::new("en"))), Some(request))
+    }
+
+    /// Start z instancją i18n przekazaną przez aplikację.
+    pub fn launch_with_i18n(i18n: Rc<RefCell<LunaI18n>>, request: Option<ComposeRequest>) -> Self {
+        Self::with_i18n(AccountStore::load(), request, i18n)
     }
 
     /// Aplikacja bez czytania konfiguracji — podglądy i testy.
     pub fn demo() -> Self {
-        Self::with_store(AccountStore::default(), None)
+        Self::demo_with_i18n(Rc::new(RefCell::new(crate::i18n::new("en"))))
     }
 
-    fn with_store(store: AccountStore, request: Option<ComposeRequest>) -> Self {
+    /// Aplikacja testowa z własną instancją i18n.
+    pub fn demo_with_i18n(i18n: Rc<RefCell<LunaI18n>>) -> Self {
+        Self::with_i18n(AccountStore::default(), None, i18n)
+    }
+
+    /// Aplikacja z gotowym stanem i własną instancją i18n.
+    pub fn with_i18n(
+        store: AccountStore,
+        request: Option<ComposeRequest>,
+        i18n: Rc<RefCell<LunaI18n>>,
+    ) -> Self {
         let demo = store.accounts.is_empty();
+        let search_placeholder = i18n.borrow().tr("Search messages").to_owned();
+        let compose = ComposeState::new(&i18n.borrow());
+        let account_form = AccountForm::with_i18n(Rc::clone(&i18n));
+        let menu = build_menu(&i18n.borrow());
         let mut app = Self {
+            i18n,
             store,
             worker: None,
             demo,
@@ -588,10 +673,13 @@ impl App {
             error: None,
             view: View::Mail,
             menu_button: MenuButton::burger(),
-            menu: build_menu(),
+            menu,
             menu_panel: None,
             account_menu_open: false,
             account_menu: Menu::new(Vec::new()),
+            context_menu: Menu::new(Vec::new()),
+            context_menu_pos: None,
+            context_actions: Vec::new(),
             inbox_baseline: None,
             last_poll: None,
             folders: Vec::new(),
@@ -601,20 +689,30 @@ impl App {
             selected: 0,
             list_scroll: 0.0,
             list_viewport: 0.0,
+            swipe_dx: 0.0,
+            swipe_row: None,
+            swipe_at: None,
+            swipe_cooldown_until: None,
             open_id: None,
             open_body: None,
             body_loading: false,
             body_scroll: 0.0,
             body_viewport: 0.0,
+            images_allowed: HashSet::new(),
+            image_cache: HashMap::new(),
+            images_loading: false,
+            image_rx: None,
+            pending_images: Vec::new(),
             compose_body_width: 0.0,
             loading: false,
-            search: SearchEntry::new(tr("Search messages")),
+            search: SearchEntry::new(search_placeholder),
             search_active: false,
-            compose: ComposeState::default(),
-            account_form: AccountForm::default(),
+            compose,
+            account_form,
             attach_picker: None,
             toast: None,
             hits: Vec::new(),
+            body_links: Vec::new(),
             pointer: None,
             controls_hover: None,
             sidebar_visible: true,
@@ -640,6 +738,21 @@ impl App {
         app
     }
 
+    /// Tłumaczy klucz w instancji i18n tej aplikacji.
+    pub fn tr(&self, key: &str) -> String {
+        self.i18n.borrow().tr(key).to_owned()
+    }
+
+    /// Tłumaczy klucz z podstawieniem `{argumentów}`.
+    pub fn tr_args(&self, key: &str, args: &[(&str, &str)]) -> String {
+        self.i18n.borrow().tr_args(key, args)
+    }
+
+    /// Współdzielona instancja i18n.
+    pub fn i18n(&self) -> &Rc<RefCell<LunaI18n>> {
+        &self.i18n
+    }
+
     /// Aktywne konto.
     pub fn account(&self) -> Option<&Account> {
         self.store.active_account()
@@ -650,7 +763,7 @@ impl App {
         self.folders
             .get(self.folder_index)
             .map(|folder| folder.name.clone())
-            .unwrap_or_else(|| tr("Inbox").to_owned())
+            .unwrap_or_else(|| self.tr("Inbox").to_owned())
     }
 
     pub fn folder_kind(&self) -> FolderKind {
@@ -676,6 +789,14 @@ impl App {
             .map(|folder| folder.name.clone())
     }
 
+    /// Nazwa folderu „Archiwum” (do gestów / menu kontekstowego).
+    pub fn archive_folder(&self) -> Option<String> {
+        self.folders
+            .iter()
+            .find(|folder| folder.kind == FolderKind::Archive)
+            .map(|folder| folder.name.clone())
+    }
+
     /// Nazwa skrzynki odbiorczej (do sprawdzania nowej poczty).
     pub fn inbox_folder(&self) -> String {
         self.folders
@@ -687,13 +808,13 @@ impl App {
 
     /// Lista kont pokazywana po kliknięciu wiersza konta w pasku bocznym.
     pub fn rebuild_account_menu(&mut self) {
-        let mut entries = vec![MenuEntry::section(tr("Accounts"))];
+        let mut entries = vec![MenuEntry::section(self.tr("Accounts"))];
         if self.store.accounts.is_empty() {
-            entries.push(MenuEntry::action(tr("No accounts yet")).disabled());
+            entries.push(MenuEntry::action(self.tr("No accounts yet")).disabled());
         } else {
             for (index, account) in self.store.accounts.iter().enumerate() {
                 let label = if index == self.store.active {
-                    format!("{}  ({})", account.email, tr("active"))
+                    format!("{}  ({})", account.email, self.tr("active"))
                 } else {
                     account.email.clone()
                 };
@@ -701,8 +822,8 @@ impl App {
             }
         }
         entries.push(MenuEntry::separator());
-        entries.push(MenuEntry::action(tr("Add account…")));
-        entries.push(MenuEntry::action(tr("Account settings")));
+        entries.push(MenuEntry::action(self.tr("Add account…")));
+        entries.push(MenuEntry::action(self.tr("Account settings")));
         self.account_menu = Menu::new(entries);
     }
 
@@ -729,7 +850,7 @@ impl App {
         self.reset_mail_state();
         self.demo = false;
         self.connect();
-        self.notify(tr("Account switched"));
+        self.notify(self.tr("Account switched"));
         self.account_menu_open = false;
     }
 
@@ -753,7 +874,7 @@ impl App {
         self.reset_mail_state();
         self.account_menu_open = false;
         self.view = View::Mail;
-        self.notify(tr("Account removed"));
+        self.notify(self.tr("Account removed"));
         if self.store.accounts.is_empty() {
             self.demo = true;
             self.load_demo();
@@ -830,11 +951,15 @@ impl App {
             return;
         };
         if !account.is_complete() {
-            self.error = Some(tr("Account configuration is incomplete").to_owned());
+            self.error = Some(self.tr("Account configuration is incomplete").to_owned());
             return;
         }
         self.demo = false;
-        self.worker = Some(MailWorker::spawn(account, self.waker.clone()));
+        self.worker = Some(MailWorker::spawn_with_i18n(
+            account,
+            self.waker.clone(),
+            &self.i18n,
+        ));
         if let Some(worker) = &self.worker {
             worker.send(Command::Connect);
         }
@@ -856,11 +981,106 @@ impl App {
 
     /// Odbiera odpowiedzi z sieci i wstawia je do stanu.
     pub fn poll(&mut self) {
+        self.poll_images();
         let Some(worker) = &self.worker else {
             return;
         };
         for reply in worker.drain() {
             self.apply_reply(reply);
+        }
+    }
+
+    fn poll_images(&mut self) {
+        let mut events = Vec::new();
+        if let Some(receiver) = &self.image_rx {
+            loop {
+                match receiver.try_recv() {
+                    Ok(reply) => events.push(reply),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        events.push(crate::images::ImageReply::Done);
+                        break;
+                    }
+                }
+            }
+        }
+        let mut done = false;
+        let mut failed = 0usize;
+        for event in events {
+            match event {
+                crate::images::ImageReply::Loaded { url, image } => {
+                    self.image_cache.insert(url, image);
+                }
+                crate::images::ImageReply::Failed { url, error } => {
+                    failed += 1;
+                    eprintln!("luna-email: obraz {url}: {error}");
+                }
+                crate::images::ImageReply::Done => done = true,
+            }
+        }
+        if failed > 0 {
+            let count = failed.to_string();
+            self.notify(self.tr_args(
+                "Could not load {count} image(s)",
+                &[("count", count.as_str())],
+            ));
+        }
+        if done {
+            self.image_rx = None;
+            let pending = std::mem::take(&mut self.pending_images);
+            let urls: Vec<String> = pending
+                .into_iter()
+                .filter(|url| !self.image_cache.contains_key(url))
+                .collect();
+            if urls.is_empty() {
+                self.images_loading = false;
+            } else {
+                self.start_image_download(urls);
+            }
+        }
+    }
+
+    fn start_image_download(&mut self, urls: Vec<String>) {
+        if urls.is_empty() {
+            self.images_loading = false;
+            return;
+        }
+        self.images_loading = true;
+        self.image_rx = Some(crate::images::spawn_download(urls, self.waker.clone()));
+    }
+
+    /// Wczytuje zdalne obrazy bieżącej wiadomości po zgodzie użytkownika.
+    pub fn load_current_images(&mut self) {
+        let Some(id) = self.selected_message_id() else {
+            return;
+        };
+        let key = format!("{}/{}", self.folder_name(), id);
+        self.images_allowed.insert(key);
+        let Some(document) = self
+            .open_body
+            .as_ref()
+            .and_then(|body| body.document.as_ref())
+        else {
+            return;
+        };
+        let urls: Vec<String> = document
+            .remote_images()
+            .into_iter()
+            .filter(|url| !self.image_cache.contains_key(url))
+            .take(32)
+            .collect();
+        if urls.is_empty() {
+            return;
+        }
+        if self.image_rx.is_some() {
+            for url in urls {
+                if !self.pending_images.contains(&url) {
+                    self.pending_images.push(url);
+                }
+            }
+            self.images_loading = true;
+        } else {
+            self.start_image_download(urls);
         }
     }
 
@@ -924,15 +1144,17 @@ impl App {
                     return;
                 }
                 if let Some(newest) = new_messages.iter().max_by_key(|message| message.date) {
+                    let i18n = self.i18n.borrow();
                     notify::new_mail(
                         new_messages.len(),
                         Some((newest.sender(), newest.subject.as_str())),
+                        &i18n,
                     );
                 }
                 let text = if new_messages.len() == 1 {
-                    tr("New message")
+                    self.tr("New message")
                 } else {
-                    tr_args(
+                    self.tr_args(
                         "{n} new messages",
                         &[("n", &new_messages.len().to_string())],
                     )
@@ -1011,9 +1233,9 @@ impl App {
                 self.compose.reset();
                 self.view = View::Mail;
                 self.notify(if saved_copy {
-                    tr("Message sent and saved to Sent")
+                    self.tr("Message sent and saved to Sent")
                 } else {
-                    tr("Message sent")
+                    self.tr("Message sent")
                 });
                 self.request_folder();
             }
@@ -1023,9 +1245,9 @@ impl App {
                 self.body_loading = false;
                 self.compose.sending = false;
                 let text = match context {
-                    "send" => format!("{}: {message}", tr("Could not send")),
-                    "message" => format!("{}: {message}", tr("Could not load message")),
-                    "folders" | "connect" => format!("{}: {message}", tr("Could not connect")),
+                    "send" => format!("{}: {message}", self.tr("Could not send")),
+                    "message" => format!("{}: {message}", self.tr("Could not load message")),
+                    "folders" | "connect" => format!("{}: {message}", self.tr("Could not connect")),
                     _ => message.clone(),
                 };
                 self.notify(text);
@@ -1187,14 +1409,29 @@ impl App {
     pub fn refresh(&mut self) {
         if self.demo {
             self.request_folder();
-            self.notify(tr("Messages refreshed"));
+            self.notify(self.tr("Messages refreshed"));
             return;
         }
         if self.worker.is_none() {
             self.connect();
         } else {
             self.request_folder();
-            self.notify(tr("Refreshing…"));
+            self.notify(self.tr("Refreshing…"));
+        }
+    }
+
+    /// Otwiera link z treści wiadomości w domyślnej aplikacji systemowej.
+    pub fn open_link(&mut self, url: &str) {
+        let lower = url.to_ascii_lowercase();
+        if !(lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("mailto:"))
+        {
+            self.notify(self.tr("Unsupported link"));
+            return;
+        }
+        if let Err(error) = std::process::Command::new("xdg-open").arg(url).spawn() {
+            self.notify(format!("{}: {error}", self.tr("Could not open link")));
         }
     }
 
@@ -1215,9 +1452,9 @@ impl App {
         }
         if manual {
             self.notify(if seen {
-                tr("Marked as read")
+                self.tr("Marked as read")
             } else {
-                tr("Marked as unread")
+                self.tr("Marked as unread")
             });
         }
         if !self.demo {
@@ -1262,7 +1499,7 @@ impl App {
             self.recompute();
             self.open_id = None;
             self.open_body = None;
-            self.notify(tr("Message moved to trash"));
+            self.notify(self.tr("Message moved to trash"));
             return;
         }
         let dest = self.trash_folder().unwrap_or_default();
@@ -1279,17 +1516,151 @@ impl App {
                 dest,
             });
         }
-        self.notify(tr("Moving message…"));
+        self.notify(self.tr("Moving message…"));
+    }
+
+    /// Przywraca zaznaczoną wiadomość z kosza do skrzynki odbiorczej.
+    pub fn restore_selected(&mut self) {
+        let Some(id) = self.selected_message_id() else {
+            return;
+        };
+        if self.folder_kind() != FolderKind::Trash {
+            return;
+        }
+        if self.demo {
+            self.messages.retain(|item| item.id != id);
+            self.recompute();
+            self.open_id = None;
+            self.open_body = None;
+            self.notify(self.tr("Message restored"));
+            return;
+        }
+        if let Some(worker) = &self.worker {
+            worker.send(Command::Move {
+                folder: self.folder_name(),
+                id,
+                dest: self.inbox_folder(),
+            });
+            self.notify(self.tr("Restoring…"));
+        }
+    }
+
+    /// Przenosi zaznaczoną wiadomość do Archiwum.
+    pub fn archive_selected(&mut self) {
+        let Some(id) = self.selected_message_id() else {
+            return;
+        };
+        if self.folder_kind() == FolderKind::Archive {
+            return;
+        }
+        let Some(dest) = self.archive_folder() else {
+            self.notify(self.tr("Archive folder not found"));
+            return;
+        };
+        if self.demo {
+            self.messages.retain(|item| item.id != id);
+            self.recompute();
+            self.open_id = None;
+            self.open_body = None;
+            self.notify(self.tr("Message archived"));
+            return;
+        }
+        if let Some(worker) = &self.worker {
+            worker.send(Command::Move {
+                folder: self.folder_name(),
+                id,
+                dest,
+            });
+            self.notify(self.tr("Archiving…"));
+        }
+    }
+
+    /// Otwiera menu kontekstowe zaznaczonej wiadomości pod kursorem.
+    pub fn open_message_menu(&mut self, position: Point) {
+        let Some(seen) = self.selected_message().map(|message| message.seen) else {
+            return;
+        };
+        let kind = self.folder_kind();
+        let mark_label = if seen {
+            self.tr("Mark as unread")
+        } else {
+            self.tr("Mark as read")
+        };
+        let mut entries = vec![
+            MenuEntry::action(self.tr("Reply")).shortcut("Ctrl+R"),
+            MenuEntry::action(self.tr("Forward")).shortcut("Ctrl+Shift+F"),
+            MenuEntry::separator(),
+            MenuEntry::action(mark_label),
+            MenuEntry::action(self.tr("Toggle star")),
+            MenuEntry::separator(),
+        ];
+        let mut actions = vec![
+            Some(MessageMenuAction::Reply),
+            Some(MessageMenuAction::Forward),
+            None,
+            Some(MessageMenuAction::ToggleRead),
+            Some(MessageMenuAction::ToggleStar),
+            None,
+        ];
+        if kind == FolderKind::Trash {
+            entries.push(MenuEntry::action(self.tr("Restore from trash")));
+            actions.push(Some(MessageMenuAction::Restore));
+            entries.push(MenuEntry::action(self.tr("Delete permanently")).shortcut("Del"));
+            actions.push(Some(MessageMenuAction::Delete));
+        } else {
+            if kind != FolderKind::Archive {
+                entries.push(MenuEntry::action(self.tr("Archive")));
+                actions.push(Some(MessageMenuAction::Archive));
+            }
+            entries.push(MenuEntry::action(self.tr("Delete message")).shortcut("Del"));
+            actions.push(Some(MessageMenuAction::Delete));
+        }
+        self.context_menu = Menu::new(entries);
+        self.context_menu.reset_scroll();
+        self.context_actions = actions;
+        self.context_menu_pos = Some(position);
+        self.menu_button.set_open(false);
+        self.account_menu_open = false;
+    }
+
+    pub fn close_message_menu(&mut self) {
+        self.context_menu_pos = None;
+        self.context_menu.set_hovered(None);
+    }
+
+    /// Wykonuje akcję z menu kontekstowego wiadomości.
+    pub fn context_menu_action(&mut self, index: usize) {
+        let action = self.context_actions.get(index).copied().flatten();
+        let seen = self.selected_message().map(|message| message.seen);
+        match action {
+            Some(MessageMenuAction::Reply) => self.compose_reply(),
+            Some(MessageMenuAction::Forward) => self.compose_forward(),
+            Some(MessageMenuAction::ToggleRead) => {
+                if let Some(seen) = seen {
+                    self.mark_seen(!seen, true);
+                }
+            }
+            Some(MessageMenuAction::ToggleStar) => self.toggle_flag(),
+            Some(MessageMenuAction::Archive) => self.archive_selected(),
+            Some(MessageMenuAction::Restore) => self.restore_selected(),
+            Some(MessageMenuAction::Delete) => self.delete_selected(),
+            None => {}
+        }
+        self.close_message_menu();
     }
 
     /// Otwiera edytor z gotowym szkicem (mailto / argumenty startowe).
     pub fn apply_compose_request(&mut self, request: ComposeRequest) {
-        self.compose = ComposeState::default();
+        let compose = ComposeState::new(&self.i18n.borrow());
+        self.compose = compose;
         if !request.to.is_empty() {
             self.compose.to.set_text(request.to.join(", "));
         }
         if !request.cc.is_empty() {
             self.compose.cc.set_text(request.cc.join(", "));
+        }
+        if !request.bcc.is_empty() {
+            self.compose.bcc.set_text(request.bcc.join(", "));
         }
         self.compose.subject.set_text(request.subject);
         self.compose.body.set_text(request.body);
@@ -1310,7 +1681,8 @@ impl App {
     /// Nowa wiadomość od zera.
     pub fn compose_new(&mut self) {
         if self.view != View::Compose {
-            self.compose = ComposeState::default();
+            let compose = ComposeState::new(&self.i18n.borrow());
+            self.compose = compose;
         }
         self.view = View::Compose;
         self.compose.focus();
@@ -1325,15 +1697,18 @@ impl App {
         let body = self
             .open_body
             .as_ref()
-            .map(|body| body.text.clone())
+            .map(|body| quote_text(&body.text))
             .unwrap_or_default();
-        let mut compose = ComposeState::default();
+        let mut compose = ComposeState::new(&self.i18n.borrow());
         compose.to.set_text(message.from_addr.clone());
         compose.subject.set_text(reply_subject(&message.subject));
-        compose
-            .body
-            .set_text(reply_body(message.sender(), message.date, &body));
-        compose.in_reply_to = Some(message.id);
+        let reply = reply_body(message.sender(), message.date, &body, &self.i18n.borrow());
+        compose.body.set_text(reply);
+        compose.in_reply_to = if message.message_id.is_empty() {
+            None
+        } else {
+            Some(message.message_id.clone())
+        };
         compose.field = ComposeField::Body;
         compose.focus();
         self.compose = compose;
@@ -1349,16 +1724,18 @@ impl App {
         let body = self
             .open_body
             .as_ref()
-            .map(|body| body.text.clone())
+            .map(|body| quote_text(&body.text))
             .unwrap_or_default();
-        let mut compose = ComposeState::default();
+        let mut compose = ComposeState::new(&self.i18n.borrow());
         compose.subject.set_text(forward_subject(&message.subject));
-        compose.body.set_text(forward_body(
+        let forwarded = forward_body(
             message.sender(),
             message.date,
             &message.subject,
             &body,
-        ));
+            &self.i18n.borrow(),
+        );
+        compose.body.set_text(forwarded);
         // Przekazanie zaczyna nowy wątek — bez `In-Reply-To`.
         compose.in_reply_to = None;
         compose.field = ComposeField::To;
@@ -1421,7 +1798,7 @@ impl App {
             added += 1;
         }
         if added > 0 {
-            self.notify(format!("{} {}", added, tr("attachments added")));
+            self.notify(format!("{} {}", added, self.tr("attachments added")));
         }
     }
 
@@ -1460,6 +1837,7 @@ impl App {
         let draft = Draft {
             to: self.compose.to.text().to_owned(),
             cc: self.compose.cc.text().to_owned(),
+            bcc: self.compose.bcc.text().to_owned(),
             subject: self.compose.subject.text().to_owned(),
             body: self.compose.body.text().to_owned(),
             attachments: self.compose.attachments.clone(),
@@ -1484,7 +1862,11 @@ impl App {
             self.compose.error = Some("Configure an account to send mail");
             return;
         };
-        let raw = match build_raw_message(account, &draft, &recipients) {
+        let raw = {
+            let i18n = self.i18n.borrow();
+            build_raw_message(account, &draft, &recipients, &i18n)
+        };
+        let raw = match raw {
             Ok(raw) => raw,
             Err(message) => {
                 self.compose.error = None;
@@ -1499,7 +1881,7 @@ impl App {
                 raw,
                 save_to: self.sent_folder(),
             });
-            self.notify(tr("Sending…"));
+            self.notify(self.tr("Sending…"));
         }
     }
 
@@ -1508,16 +1890,16 @@ impl App {
         let account = match self.account_form.to_account() {
             Ok(account) => account,
             Err(message) => {
-                self.account_form.message = Some(tr(message).to_owned());
+                self.account_form.message = Some(self.tr(message).to_owned());
                 return;
             }
         };
         self.store.upsert(account);
         if let Err(error) = self.store.save() {
-            self.account_form.message = Some(format!("{}: {error}", tr("Could not save")));
+            self.account_form.message = Some(format!("{}: {error}", self.tr("Could not save")));
             return;
         }
-        self.account_form.message = Some(tr("Account saved").to_owned());
+        self.account_form.message = Some(self.tr("Account saved").to_owned());
         self.account_form.confirm_remove = false;
         self.demo = false;
         self.view = View::Mail;
@@ -1540,6 +1922,7 @@ impl App {
             View::Compose => match self.compose.field {
                 ComposeField::To => self.compose.to.insert_str(text),
                 ComposeField::Cc => self.compose.cc.insert_str(text),
+                ComposeField::Bcc => self.compose.bcc.insert_str(text),
                 ComposeField::Subject => self.compose.subject.insert_str(text),
                 ComposeField::Body => self.compose.body.insert_str(text),
             },
@@ -1564,6 +1947,7 @@ impl App {
             View::Compose => match self.compose.field {
                 ComposeField::To => self.compose.to.backspace(),
                 ComposeField::Cc => self.compose.cc.backspace(),
+                ComposeField::Bcc => self.compose.bcc.backspace(),
                 ComposeField::Subject => self.compose.subject.backspace(),
                 ComposeField::Body => self.compose.body.backspace(),
             },
@@ -1582,6 +1966,7 @@ impl App {
             View::Compose => match self.compose.field {
                 ComposeField::To => self.compose.to.delete_forward(),
                 ComposeField::Cc => self.compose.cc.delete_forward(),
+                ComposeField::Bcc => self.compose.bcc.delete_forward(),
                 ComposeField::Subject => self.compose.subject.delete_forward(),
                 ComposeField::Body => self.compose.body.delete_forward(),
             },
@@ -1636,6 +2021,14 @@ impl App {
                     EntryCursor::Cc,
                     EntryCursor::Cc,
                     EntryCursor::Cc,
+                ),
+                ComposeField::Bcc => (
+                    EntryCursor::Bcc,
+                    EntryCursor::Bcc,
+                    EntryCursor::Bcc,
+                    EntryCursor::Bcc,
+                    EntryCursor::Bcc,
+                    EntryCursor::Bcc,
                 ),
                 ComposeField::Subject => (
                     EntryCursor::Subject,
@@ -1711,6 +2104,7 @@ impl App {
             View::Compose => match self.compose.field {
                 ComposeField::To => EntryCursor::To,
                 ComposeField::Cc => EntryCursor::Cc,
+                ComposeField::Bcc => EntryCursor::Bcc,
                 ComposeField::Subject => EntryCursor::Subject,
                 ComposeField::Body => EntryCursor::Body,
             },
@@ -1729,6 +2123,7 @@ impl App {
             },
             EntryCursor::To => cursor_entry(&mut self.compose.to, op, shift),
             EntryCursor::Cc => cursor_entry(&mut self.compose.cc, op, shift),
+            EntryCursor::Bcc => cursor_entry(&mut self.compose.bcc, op, shift),
             EntryCursor::Subject => cursor_entry(&mut self.compose.subject, op, shift),
             EntryCursor::Body => match op {
                 CursorOp::Left => self.compose.body.move_left_selecting(shift),
@@ -1747,6 +2142,7 @@ impl App {
             View::Compose => match self.compose.field {
                 ComposeField::To => self.compose.to.select_all(),
                 ComposeField::Cc => self.compose.cc.select_all(),
+                ComposeField::Bcc => self.compose.bcc.select_all(),
                 ComposeField::Subject => self.compose.subject.select_all(),
                 ComposeField::Body => self.compose.body.select_all(),
             },
@@ -1761,6 +2157,7 @@ impl App {
             View::Compose => match self.compose.field {
                 ComposeField::To => self.compose.to.copy(),
                 ComposeField::Cc => self.compose.cc.copy(),
+                ComposeField::Bcc => self.compose.bcc.copy(),
                 ComposeField::Subject => self.compose.subject.copy(),
                 ComposeField::Body => self.compose.body.copy(),
             },
@@ -1775,6 +2172,7 @@ impl App {
             View::Compose => match self.compose.field {
                 ComposeField::To => self.compose.to.cut(),
                 ComposeField::Cc => self.compose.cc.cut(),
+                ComposeField::Bcc => self.compose.bcc.cut(),
                 ComposeField::Subject => self.compose.subject.cut(),
                 ComposeField::Body => self.compose.body.cut(),
             },
@@ -1790,6 +2188,7 @@ impl App {
                 match self.compose.field {
                     ComposeField::To => self.compose.to.paste(text),
                     ComposeField::Cc => self.compose.cc.paste(text),
+                    ComposeField::Bcc => self.compose.bcc.paste(text),
                     ComposeField::Subject => self.compose.subject.paste(text),
                     ComposeField::Body => self.compose.body.paste(text),
                 }
@@ -1953,37 +2352,37 @@ impl App {
         self.connecting = false;
         self.folders = vec![
             FolderInfo {
-                name: tr("Inbox").to_owned(),
+                name: self.tr("Inbox").to_owned(),
                 kind: FolderKind::Inbox,
                 unread: 3,
                 total: 0,
             },
             FolderInfo {
-                name: tr("Starred").to_owned(),
+                name: self.tr("Starred").to_owned(),
                 kind: FolderKind::Custom,
                 unread: 0,
                 total: 0,
             },
             FolderInfo {
-                name: tr("Sent").to_owned(),
+                name: self.tr("Sent").to_owned(),
                 kind: FolderKind::Sent,
                 unread: 0,
                 total: 0,
             },
             FolderInfo {
-                name: tr("Drafts").to_owned(),
+                name: self.tr("Drafts").to_owned(),
                 kind: FolderKind::Drafts,
                 unread: 0,
                 total: 0,
             },
             FolderInfo {
-                name: tr("Archive").to_owned(),
+                name: self.tr("Archive").to_owned(),
                 kind: FolderKind::Archive,
                 unread: 0,
                 total: 0,
             },
             FolderInfo {
-                name: tr("Trash").to_owned(),
+                name: self.tr("Trash").to_owned(),
                 kind: FolderKind::Trash,
                 unread: 0,
                 total: 0,
@@ -2021,6 +2420,7 @@ enum EntryCursor {
     Search,
     To,
     Cc,
+    Bcc,
     Subject,
     Body,
 }
@@ -2060,6 +2460,7 @@ fn build_raw_message(
     account: &Account,
     draft: &Draft,
     recipients: &[String],
+    i18n: &LunaI18n,
 ) -> Result<Vec<u8>, String> {
     use mail_builder::headers::address::Address;
     use mail_builder::headers::date::Date;
@@ -2089,9 +2490,23 @@ fn build_raw_message(
             cc_addresses.into_iter().map(Address::from).collect(),
         ));
     }
+    let bcc_addresses = crate::model::parse_addresses(&draft.bcc);
+    if !bcc_addresses.is_empty() {
+        builder = builder.bcc(Address::new_list(
+            bcc_addresses.into_iter().map(Address::from).collect(),
+        ));
+    }
     if let Some(parent) = &draft.in_reply_to {
+        // `Message-ID` bywa z nawiasami `<...>`; mail-builder dodaje je sam.
+        let parent = parent
+            .trim()
+            .trim_start_matches('<')
+            .trim_end_matches('>')
+            .trim();
         if !parent.is_empty() {
-            builder = builder.in_reply_to(parent.clone());
+            builder = builder
+                .in_reply_to(parent.to_owned())
+                .references(parent.to_owned());
         }
     }
     for attachment in &draft.attachments {
@@ -2103,7 +2518,18 @@ fn build_raw_message(
     }
     builder
         .write_to_vec()
-        .map_err(|error| format!("{}: {error}", tr("Could not build message")))
+        .map_err(|error| format!("{}: {error}", i18n.tr("Could not build message")))
+}
+
+/// Tekst oryginału do cytatu: gdyby mimo wszystko zawierał HTML (np. część
+/// nadawcy w `text/plain`), zamieniamy go na czytelny tekst zamiast wklejać
+/// surowe znaczniki.
+fn quote_text(body: &str) -> String {
+    if crate::html::looks_like_html(body) {
+        crate::html::html_to_text(body)
+    } else {
+        body.to_owned()
+    }
 }
 
 /// Typ MIME z rozszerzenia (wystarczający dla załączników).
@@ -2136,41 +2562,40 @@ fn mime_from_name(name: &str) -> String {
     .to_owned()
 }
 
-fn build_menu() -> Menu {
+fn build_menu(i18n: &LunaI18n) -> Menu {
     Menu::new(vec![
-        MenuEntry::section(tr("Message")),
-        MenuEntry::action(tr("New message")).shortcut("Ctrl+N"),
-        MenuEntry::action(tr("Reply")).shortcut("Ctrl+R"),
-        MenuEntry::action(tr("Forward")).shortcut("Ctrl+Shift+F"),
+        MenuEntry::section(i18n.tr("Message").to_owned()),
+        MenuEntry::action(i18n.tr("New message").to_owned()).shortcut("Ctrl+N"),
+        MenuEntry::action(i18n.tr("Reply").to_owned()).shortcut("Ctrl+R"),
+        MenuEntry::action(i18n.tr("Forward").to_owned()).shortcut("Ctrl+Shift+F"),
         MenuEntry::separator(),
-        MenuEntry::section(tr("View")),
-        MenuEntry::action(tr("Refresh")).shortcut("F5"),
-        MenuEntry::action(tr("Mark as read")).shortcut("Ctrl+Shift+R"),
-        MenuEntry::action(tr("Mark as unread")).shortcut("Ctrl+Shift+U"),
-        MenuEntry::action(tr("Toggle star")).shortcut("S"),
-        MenuEntry::action(tr("Delete message")).shortcut("Del"),
+        MenuEntry::section(i18n.tr("View").to_owned()),
+        MenuEntry::action(i18n.tr("Refresh").to_owned()).shortcut("F5"),
+        MenuEntry::action(i18n.tr("Mark as read").to_owned()).shortcut("Ctrl+Shift+R"),
+        MenuEntry::action(i18n.tr("Mark as unread").to_owned()).shortcut("Ctrl+Shift+U"),
+        MenuEntry::action(i18n.tr("Toggle star").to_owned()).shortcut("S"),
+        MenuEntry::action(i18n.tr("Delete message").to_owned()).shortcut("Del"),
         MenuEntry::separator(),
-        MenuEntry::section(tr("Luna")),
-        MenuEntry::action(tr("Switch account")),
-        MenuEntry::action(tr("Add account…")),
-        MenuEntry::action(tr("Account settings")),
-        MenuEntry::action(tr("About Luna Mail")),
-        MenuEntry::action(tr("Quit")).shortcut("Ctrl+Q"),
+        MenuEntry::section(i18n.tr("Luna").to_owned()),
+        MenuEntry::action(i18n.tr("Switch account").to_owned()),
+        MenuEntry::action(i18n.tr("Add account…").to_owned()),
+        MenuEntry::action(i18n.tr("Account settings").to_owned()),
+        MenuEntry::action(i18n.tr("About Luna Mail").to_owned()),
+        MenuEntry::action(i18n.tr("Quit").to_owned()).shortcut("Ctrl+Q"),
     ])
 }
 
 /// Pętla aplikacji.
 pub fn run(request: Option<ComposeRequest>) -> Result<(), Box<dyn Error>> {
-    set_locale(preferred_locale());
-    load_catalogs_from_dirs();
+    let i18n = Rc::new(RefCell::new(crate::i18n::from_config()));
+    let title = i18n.borrow().tr("Luna Mail").to_owned();
+    let poll_i18n = Rc::clone(&i18n);
 
-    let mut app = match request {
-        Some(request) => App::launch_with(request),
-        None => App::launch(),
-    };
+    let mut app = App::launch_with_i18n(i18n, request);
     let settings = ThemeSettings::load();
     let system_dark = libluna_core::appearance::system_dark();
-    let config = AppConfig::new(tr("Luna Mail"))
+    let config = AppConfig::new(title)
+        .poll(move || poll_i18n.borrow_mut().poll_config())
         .app_id("eu.luna.Email")
         .initial_size(1080, 720)
         .settings(settings)
@@ -2187,9 +2612,9 @@ pub fn run(request: Option<ComposeRequest>) -> Result<(), Box<dyn Error>> {
         crate::ui::handle_events(&mut app, frame.events, frame.size, &theme, frame.text);
 
         let title = match app.view {
-            View::Compose => tr("New message").to_owned(),
-            View::Account => tr("Account settings").to_owned(),
-            View::About => tr("About Luna Mail").to_owned(),
+            View::Compose => app.tr("New message"),
+            View::Account => app.tr("Account settings"),
+            View::About => app.tr("About Luna Mail"),
             View::Mail => {
                 let unread = app.messages.iter().filter(|item| !item.seen).count();
                 crate::model::window_title(&app.folder_name(), unread)
@@ -2241,7 +2666,7 @@ pub fn run(request: Option<ComposeRequest>) -> Result<(), Box<dyn Error>> {
         }
         // Gdy czekamy na sieć, odświeżamy się regularnie (wątek może nie mieć
         // jeszcze uchwytu budzenia).
-        if app.connecting || app.loading || app.body_loading {
+        if app.connecting || app.loading || app.body_loading || app.images_loading {
             frame.request_frame_after(Duration::from_millis(120));
         }
         // Nowa poczta: sprawdzamy skrzynkę co minutę, dopóki okno jest otwarte.
@@ -2292,6 +2717,7 @@ fn demo_message(
 ) -> MessageSummary {
     MessageSummary {
         id: id.to_owned(),
+        message_id: format!("<{id}@demo.luna>"),
         from_name: from_name.to_owned(),
         from_addr: from_addr.to_owned(),
         to_name: String::new(),
@@ -2416,8 +2842,17 @@ fn demo_drafts(_now: i64) -> Vec<MessageSummary> {
     Vec::new()
 }
 
-fn demo_trash(_now: i64) -> Vec<MessageSummary> {
-    Vec::new()
+fn demo_trash(now: i64) -> Vec<MessageSummary> {
+    vec![demo_message(
+        "trash-1",
+        "Stary nadawca",
+        "stary@example.org",
+        "Wiadomość w koszu",
+        now - 3 * 86_400,
+        true,
+        false,
+        false,
+    )]
 }
 
 fn demo_archive(now: i64) -> Vec<MessageSummary> {
@@ -2434,6 +2869,7 @@ fn demo_archive(now: i64) -> Vec<MessageSummary> {
 }
 
 fn demo_body(id: &str, now: i64) -> Option<MessageBody> {
+    let mut document = None;
     let text = match id {
         "demo-1" => format!(
             "Cześć!\n\nWłaśnie ukazało się wydanie PaganOS 7.3.4. Najważniejsze zmiany:\n\n\
@@ -2447,14 +2883,22 @@ fn demo_body(id: &str, now: i64) -> Option<MessageBody> {
             "Hej,\n\nw załączniku wrzucam najnowszą wersję projektu. Zmieniłam paletę \
              na chłodniejszą i dodałam wariant ciemny.\n\nDaj znać, czy pasuje.\n\nMarta"
         ),
-        "demo-3" => format!(
-            "Nowy pull request w repozytorium luna:\n\n\
-             #128 — klient poczty na bazie email-lib\n\n\
-             - IMAP: foldery, lista wiadomości, podgląd\n\
-             - SMTP: wysyłka i kopia w „Wysłanych”\n\
-             - obsługa załączników i tryb demo\n\n\
-             Zobacz zmiany w przeglądarce GitHuba."
-        ),
+        "demo-3" => {
+            let parsed = crate::html::parse_html(
+                "<h3>Nowy pull request w repozytorium luna</h3>\
+                 <p><b>#128</b> — klient poczty na bazie email-lib</p>\
+                 <table>\n\
+                 <tr><th>Element</th><th>Status</th></tr>\n\
+                 <tr><td>IMAP: foldery, lista wiadomości, podgląd</td><td>gotowe</td></tr>\n\
+                 <tr><td>SMTP: wysyłka i kopia w „Wysłanych”</td><td>gotowe</td></tr>\n\
+                 <tr><td>Załączniki i tryb demo</td><td>gotowe</td></tr>\n\
+                 </table>\
+                 <p><a href=\"https://github.com/LunaDesktop/luna/pull/128\">Zobacz zmiany na GitHubie</a></p>",
+            );
+            let text = parsed.to_text();
+            document = Some(parsed);
+            text
+        }
         "demo-4" => format!(
             "Dzień dobry,\n\ninformujemy, że Twoja przesyłka została przyjęta do doręczenia. \
              Przewidywany termin dostawy: jutro do godziny 18:00.\n\n\
@@ -2473,6 +2917,10 @@ fn demo_body(id: &str, now: i64) -> Option<MessageBody> {
             "Dzień dobry,\n\nw załączniku faktury za październik. Proszę o potwierdzenie \
              otrzymania.\n\nPozdrawiam,\nAnna Wiśniewska"
         ),
+        "trash-1" => {
+            "Ta wiadomość jest w koszu. Możesz ją przywrócić z menu PPM lub gestem w prawo."
+                .to_owned()
+        }
         "sent-1" => format!(
             "Cześć Marto,\n\nprojekt wygląda świetnie — wariant ciemny jest dużo lepszy. \
              Wysyłam uwagi do ikon w załączniku.\n\nDzięki!"
@@ -2502,7 +2950,11 @@ fn demo_body(id: &str, now: i64) -> Option<MessageBody> {
         Vec::new()
     };
     let _ = now;
-    Some(MessageBody { text, attachments })
+    Some(MessageBody {
+        text,
+        document,
+        attachments,
+    })
 }
 
 /// Pomoc dla UI: inicjały nadawcy.
@@ -2634,7 +3086,8 @@ mod tests {
         app.select(0);
         app.compose_forward();
         assert!(app.compose.subject.text().starts_with("Fwd:"));
-        assert!(app.compose.body.text().contains("Przekazana wiadomość"));
+        let forwarded = app.tr("Forwarded message");
+        assert!(app.compose.body.text().contains(&forwarded));
     }
 
     #[test]
@@ -2700,6 +3153,7 @@ mod tests {
         app.apply_compose_request(ComposeRequest {
             to: vec!["luna@mijsys.pl".to_owned()],
             cc: vec!["kopia@example.org".to_owned()],
+            bcc: vec!["ukryta@example.org".to_owned()],
             subject: "[luna-report] Luna".to_owned(),
             body: "Opis problemu".to_owned(),
             attachments: Vec::new(),
@@ -2707,6 +3161,7 @@ mod tests {
         assert_eq!(app.view, View::Compose);
         assert_eq!(app.compose.to.text(), "luna@mijsys.pl");
         assert_eq!(app.compose.cc.text(), "kopia@example.org");
+        assert_eq!(app.compose.bcc.text(), "ukryta@example.org");
         assert_eq!(app.compose.subject.text(), "[luna-report] Luna");
         assert_eq!(app.compose.body.text(), "Opis problemu");
         assert_eq!(app.compose.field, ComposeField::Body);
@@ -2787,8 +3242,13 @@ mod tests {
             body: "Treść wiadomości".to_owned(),
             ..Draft::default()
         };
-        let raw = build_raw_message(&account, &draft, &["bob@example.org".to_owned()])
-            .expect("wiadomość");
+        let raw = build_raw_message(
+            &account,
+            &draft,
+            &["bob@example.org".to_owned()],
+            &crate::i18n::new("en"),
+        )
+        .expect("wiadomość");
         let text = String::from_utf8_lossy(&raw);
         assert!(text.contains("bob@example.org"));
         assert!(text.contains("Subject: Temat"));
@@ -2798,5 +3258,92 @@ mod tests {
             .split("\r\n\r\n")
             .nth(1)
             .is_some_and(|body| !body.trim().is_empty()));
+    }
+
+    #[test]
+    fn quote_text_converts_html_source_to_plain_text() {
+        let text = quote_text("<!DOCTYPE html><html><body><p>Hej</p></body></html>");
+        assert!(text.contains("Hej"), "{text}");
+        assert!(!text.contains('<'), "{text}");
+    }
+
+    #[test]
+    fn message_context_menu_offers_actions_and_runs_them() {
+        let mut app = app_with_demo();
+        app.select(0);
+        app.open_message_menu(Point::new(100.0, 100.0));
+        assert!(app.context_menu_pos.is_some());
+        assert_eq!(app.context_menu.entries().len(), 8);
+        // Odpowiedz otwiera edytor i zamyka menu.
+        app.context_menu_action(0);
+        assert_eq!(app.view, View::Compose);
+        assert!(app.compose.subject.text().starts_with("Re:"));
+        assert!(app.context_menu_pos.is_none());
+    }
+
+    #[test]
+    fn trash_menu_offers_restore_and_restores_the_message() {
+        let mut app = app_with_demo();
+        app.select_folder(5); // Kosz (kolejność folderów demo)
+        assert!(app.messages.iter().any(|message| message.id == "trash-1"));
+        app.select(0);
+        app.open_message_menu(Point::new(50.0, 50.0));
+        let restore_label = app.tr("Restore from trash");
+        let restore_index = app
+            .context_menu
+            .entries()
+            .iter()
+            .position(|entry| {
+                matches!(
+                    entry,
+                    MenuEntry::Action { label, .. } if label == &restore_label
+                )
+            })
+            .expect("pozycja Przywróć z kosza");
+        let before = app.messages.len();
+        app.context_menu_action(restore_index);
+        assert_eq!(app.messages.len(), before - 1);
+        let restored = app.tr("Message restored");
+        assert!(app
+            .toast
+            .as_ref()
+            .is_some_and(|(text, _)| text.contains(&restored)));
+    }
+
+    #[test]
+    fn archiving_in_demo_removes_the_row() {
+        let mut app = app_with_demo();
+        app.select(0);
+        let before = app.messages.len();
+        app.archive_selected();
+        assert_eq!(app.messages.len(), before - 1);
+        let archived = app.tr("Message archived");
+        assert!(app
+            .toast
+            .as_ref()
+            .is_some_and(|(text, _)| text.contains(&archived)));
+    }
+
+    #[test]
+    fn raw_message_uses_message_id_for_threading() {
+        let account = Account::from_email("ala@example.org");
+        let draft = Draft {
+            to: "bob@example.org".to_owned(),
+            subject: "Re: Temat".to_owned(),
+            body: "Odpowiedź".to_owned(),
+            in_reply_to: Some("<root@example.org>".to_owned()),
+            ..Draft::default()
+        };
+        let raw = build_raw_message(
+            &account,
+            &draft,
+            &["bob@example.org".to_owned()],
+            &crate::i18n::new("en"),
+        )
+        .expect("wiadomość");
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains("In-Reply-To: <root@example.org>"), "{text}");
+        assert!(text.contains("References: <root@example.org>"), "{text}");
+        assert!(!text.contains("<<"), "{text}");
     }
 }

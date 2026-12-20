@@ -5,7 +5,7 @@
 //! ```text
 //! luna-email 'mailto:luna@mijsys.pl?subject=...&body=...'
 //! luna-email --to a@b.c --subject "Temat" --body "Treść" \
-//!            --attach raport.txt --cc kopia@b.c
+//!            --attach raport.txt --cc kopia@b.c --bcc ukryta@b.c
 //! luna-email --to a@b.c --body-file /tmp/treść.txt
 //! ```
 //!
@@ -21,6 +21,7 @@ use crate::model::parse_addresses;
 pub struct ComposeRequest {
     pub to: Vec<String>,
     pub cc: Vec<String>,
+    pub bcc: Vec<String>,
     pub subject: String,
     pub body: String,
     pub attachments: Vec<PathBuf>,
@@ -31,6 +32,7 @@ impl ComposeRequest {
     pub fn is_empty(&self) -> bool {
         self.to.is_empty()
             && self.cc.is_empty()
+            && self.bcc.is_empty()
             && self.subject.is_empty()
             && self.body.is_empty()
             && self.attachments.is_empty()
@@ -58,6 +60,12 @@ where
             "--cc" => {
                 if let Some(value) = args.next() {
                     request.cc.extend(parse_addresses(&value));
+                    requested = true;
+                }
+            }
+            "--bcc" => {
+                if let Some(value) = args.next() {
+                    request.bcc.extend(parse_addresses(&value));
                     requested = true;
                 }
             }
@@ -124,6 +132,7 @@ fn fill_from_mailto(uri: &str, request: &mut ComposeRequest) {
             "subject" => request.subject = value,
             "body" => request.body = value,
             "cc" => request.cc.extend(parse_addresses(&value)),
+            "bcc" => request.bcc.extend(parse_addresses(&value)),
             "to" => request.to.extend(parse_addresses(&value)),
             _ => {}
         }
@@ -212,6 +221,8 @@ mod tests {
             "Ania <ania@example.org>, bob@example.org",
             "--cc",
             "kopia@example.org",
+            "--bcc",
+            "ukryta@example.org",
             "--subject",
             "Temat",
             "--body",
@@ -222,6 +233,7 @@ mod tests {
         .expect("szkic");
         assert_eq!(request.to, ["ania@example.org", "bob@example.org"]);
         assert_eq!(request.cc, ["kopia@example.org"]);
+        assert_eq!(request.bcc, ["ukryta@example.org"]);
         assert_eq!(request.subject, "Temat");
         assert_eq!(request.body, "Treść");
         assert_eq!(request.attachments, [PathBuf::from("/tmp/raport.txt")]);

@@ -6,6 +6,8 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use libluna_i18n::LunaI18n;
+
 /// Rodzaj folderu — decyduje o ikonie i o tym, czy wolno w nim wysyłać/usuwać.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FolderKind {
@@ -57,6 +59,8 @@ pub struct FolderInfo {
 pub struct MessageSummary {
     /// Identyfikator backendu (dla IMAP: numer UID jako tekst).
     pub id: String,
+    /// Nagłówek `Message-ID` (z nawiasami `<...>`) do wątkowania odpowiedzi.
+    pub message_id: String,
     pub from_name: String,
     pub from_addr: String,
     pub to_name: String,
@@ -113,7 +117,10 @@ impl AttachmentInfo {
 /// Wczytana treść wiadomości.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MessageBody {
+    /// Tekstowa reprezentacja (snippet, cytowanie, fallback podglądu).
     pub text: String,
+    /// Strukturalna treść HTML, jeśli wiadomość ją zawierała.
+    pub document: Option<crate::html::RichDocument>,
     pub attachments: Vec<AttachmentInfo>,
 }
 
@@ -122,6 +129,7 @@ pub struct MessageBody {
 pub struct Draft {
     pub to: String,
     pub cc: String,
+    pub bcc: String,
     pub subject: String,
     pub body: String,
     pub attachments: Vec<AttachmentInfo>,
@@ -194,7 +202,15 @@ pub fn validate_draft(draft: &Draft) -> Result<Vec<String>, DraftError> {
     if recipients.is_empty() {
         return Err(DraftError::NoRecipients);
     }
-    if recipients.iter().any(|addr| !looks_like_address(addr)) {
+    let extra: Vec<String> = parse_addresses(&draft.cc)
+        .into_iter()
+        .chain(parse_addresses(&draft.bcc))
+        .collect();
+    if recipients
+        .iter()
+        .chain(extra.iter())
+        .any(|addr| !looks_like_address(addr))
+    {
         return Err(DraftError::BadRecipient);
     }
     Ok(recipients)
@@ -264,8 +280,8 @@ pub fn format_when(secs: i64, now: i64) -> String {
     if secs <= 0 {
         return String::new();
     }
-    let (day, month, year, hour, minute) = civil_from_unix(secs);
-    let (today_day, today_month, today_year, _, _) = civil_from_unix(now);
+    let (day, month, year, hour, minute) = local_civil(secs);
+    let (today_day, today_month, today_year, _, _) = local_civil(now);
     if (day, month, year) == (today_day, today_month, today_year) {
         format!("{hour:02}:{minute:02}")
     } else if year == today_year {
@@ -275,13 +291,31 @@ pub fn format_when(secs: i64, now: i64) -> String {
     }
 }
 
-/// Pełna data do nagłówka podglądu: `12.03.2025, 14:07`.
+/// Pełna data do nagłówka podglądu: `12.03.2025, 14:07` (czas lokalny).
 pub fn format_full_date(secs: i64) -> String {
     if secs <= 0 {
         return String::new();
     }
-    let (day, month, year, hour, minute) = civil_from_unix(secs);
+    let (day, month, year, hour, minute) = local_civil(secs);
     format!("{day:02}.{month:02}.{year}, {hour:02}:{minute:02}")
+}
+
+/// Lokalne (strefa systemowa) składowe czasu; fallback do UTC, gdy libc zawiedzie.
+fn local_civil(secs: i64) -> (i64, i64, i64, i64, i64) {
+    let time = secs as libc::time_t;
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
+    let result = unsafe { libc::localtime_r(&time, tm.as_mut_ptr()) };
+    if result.is_null() {
+        return civil_from_unix(secs);
+    }
+    let tm = unsafe { tm.assume_init() };
+    (
+        tm.tm_mday as i64,
+        tm.tm_mon as i64 + 1,
+        tm.tm_year as i64 + 1900,
+        tm.tm_hour as i64,
+        tm.tm_min as i64,
+    )
 }
 
 /// Konwersja unix → (dzień, miesiąc, rok, godzina, minuta) bez zewnętrznych crate'ów.
@@ -357,24 +391,34 @@ pub fn forward_subject(subject: &str) -> String {
 }
 
 /// Treść odpowiedzi z cytatem oryginału (plain text, bez HTML).
-pub fn reply_body(sender: &str, date: i64, body: &str) -> String {
+pub fn reply_body(sender: &str, date: i64, body: &str, i18n: &LunaI18n) -> String {
     let when = format_full_date(date);
     let quoted: String = body
         .lines()
-        .map(|line| format!("> {line}"))
+        .map(|line| {
+            if line.trim().is_empty() {
+                ">".to_owned()
+            } else {
+                format!("> {line}")
+            }
+        })
         .collect::<Vec<_>>()
         .join("\n");
-    // Nagłówek cytatu jest neutralny językowo — trafia do treści wiadomości,
-    // więc nie może zależeć od języka interfejsu nadawcy.
-    format!("\n\n--- {sender}, {when} ---\n{quoted}")
+    let header = i18n.tr_args(
+        "On {date}, {sender} wrote:",
+        &[("date", &when), ("sender", sender)],
+    );
+    format!("\n\n{header}\n{quoted}")
 }
 
 /// Treść przekazania z nagłówkiem.
-pub fn forward_body(sender: &str, date: i64, subject: &str, body: &str) -> String {
+pub fn forward_body(sender: &str, date: i64, subject: &str, body: &str, i18n: &LunaI18n) -> String {
     let when = format_full_date(date);
-    format!(
-        "\n\n---------- Przekazana wiadomość ----------\nOd: {sender}\nData: {when}\nTemat: {subject}\n\n{body}"
-    )
+    let title = i18n.tr_args("Forwarded message", &[]);
+    let from = i18n.tr_args("From: {sender}", &[("sender", sender)]);
+    let date_line = i18n.tr_args("Date: {date}", &[("date", &when)]);
+    let subject_line = i18n.tr_args("Subject: {subject}", &[("subject", subject)]);
+    format!("\n\n---------- {title} ----------\n{from}\n{date_line}\n{subject_line}\n\n{body}")
 }
 
 /// Wybiera pierwszą niepustą linię tematu do nagłówka okna.
@@ -476,10 +520,32 @@ mod tests {
     #[test]
     fn when_is_time_today_and_date_otherwise() {
         let now = 1_700_000_000; // 2023-11-14 22:13 UTC
-        assert_eq!(format_when(now, now), "22:13");
-        assert_eq!(format_when(now - 86_400, now), "13.11");
-        assert_eq!(format_when(now - 400 * 86_400, now), "10.10.2022");
+        let (_, _, _, hour, minute) = local_civil(now);
+        assert_eq!(format_when(now, now), format!("{hour:02}:{minute:02}"));
+        let yesterday = now - 86_400;
+        let (day, month, _, _, _) = local_civil(yesterday);
+        assert_eq!(format_when(yesterday, now), format!("{day:02}.{month:02}"));
+        let old = now - 400 * 86_400;
+        let (day, month, year, _, _) = local_civil(old);
+        assert_eq!(format_when(old, now), format!("{day:02}.{month:02}.{year}"));
         assert_eq!(format_when(0, now), "");
+        // Funkcja UTC pozostaje poprawna matematycznie (fallback).
+        assert_eq!(civil_from_unix(now), (14, 11, 2023, 22, 13));
+    }
+
+    #[test]
+    fn reply_quotes_blank_lines_without_trailing_space() {
+        let body = reply_body(
+            "Ala",
+            1_700_000_000,
+            "Pierwsza\n\nDruga",
+            &crate::i18n::new("en"),
+        );
+        assert!(body.contains("> Pierwsza"), "{body}");
+        assert!(body.contains("\n>\n"), "{body}");
+        assert!(body.contains("> Druga"), "{body}");
+        assert!(!body.contains("> \n"), "{body}");
+        assert!(body.contains("On ") || body.contains("Dnia "), "{body}");
     }
 
     #[test]

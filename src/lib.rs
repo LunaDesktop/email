@@ -8,13 +8,18 @@ pub mod account;
 pub mod app;
 pub mod backend;
 pub mod cli;
+pub mod html;
+pub mod images;
 pub mod model;
 pub mod notify;
+pub mod rich;
 pub mod ui;
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::error::Error;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use backend::{Command, MailWorker, Reply};
@@ -52,7 +57,8 @@ pub fn run_daemon() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
-    let worker = MailWorker::spawn(account, None);
+    let i18n = Rc::new(RefCell::new(crate::i18n::from_config()));
+    let worker = MailWorker::spawn_with_i18n(account, None, &i18n);
     worker.send(Command::Connect);
 
     let mut inbox: Option<String> = None;
@@ -83,6 +89,7 @@ pub fn run_daemon() -> Result<(), Box<dyn Error>> {
                             notify::new_mail(
                                 fresh.len(),
                                 Some((newest.sender(), newest.subject.as_str())),
+                                &i18n.borrow(),
                             );
                         }
                     }
@@ -142,3 +149,5 @@ impl Drop for DaemonLock {
         let _ = std::fs::remove_file(&self.path);
     }
 }
+
+pub mod i18n;

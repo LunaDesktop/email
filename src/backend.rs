@@ -5,6 +5,8 @@
 //! Tokio i odsyła gotowe [`Reply`]. Każde odświeżenie robi tylko
 //! `try_recv()` — nigdy `recv()`.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -27,11 +29,12 @@ use email::smtp::config::{SmtpAuthConfig, SmtpConfig};
 use email::smtp::SmtpContextBuilder;
 use email::tls::{Encryption as TlsEncryption, Tls};
 use email::{account::config::passwd::PasswordConfig, account::config::AccountConfig};
-use libluna_i18n::tr;
+use libluna_i18n::LunaI18n;
 use libluna_platform::WakeHandle;
 use secret::Secret;
 
 use crate::account::{Account, Encryption};
+use crate::html::{html_to_text, looks_like_html, parse_html, RichDocument};
 use crate::model::{snippet, AttachmentInfo, FolderInfo, FolderKind, MessageBody, MessageSummary};
 
 /// Ile wiadomości pobieramy na stronę listy.
@@ -134,6 +137,30 @@ pub struct MailWorker {
 impl MailWorker {
     /// Uruchamia wątek. `waker` budzi pętlę rysowania, gdy przyjdzie odpowiedź.
     pub fn spawn(account: Account, waker: Option<WakeHandle>) -> Self {
+        let timeout_message = crate::i18n::new("en")
+            .tr("Connection to the mail server timed out")
+            .to_owned();
+        Self::spawn_with_timeout(account, waker, timeout_message)
+    }
+
+    /// Uruchamia wątek z komunikatem limitu czasu z instancji i18n aplikacji.
+    pub fn spawn_with_i18n(
+        account: Account,
+        waker: Option<WakeHandle>,
+        i18n: &Rc<RefCell<LunaI18n>>,
+    ) -> Self {
+        let timeout_message = i18n
+            .borrow()
+            .tr("Connection to the mail server timed out")
+            .to_owned();
+        Self::spawn_with_timeout(account, waker, timeout_message)
+    }
+
+    fn spawn_with_timeout(
+        account: Account,
+        waker: Option<WakeHandle>,
+        timeout_message: String,
+    ) -> Self {
         let (command_tx, command_rx) = mpsc::channel();
         let (reply_tx, reply_rx) = mpsc::channel();
         let wake_slot = Arc::new(Mutex::new(waker));
@@ -171,8 +198,7 @@ impl MailWorker {
                                 Ok(reply) => reply,
                                 Err(_) => Some(Reply::Error {
                                     context: "connect",
-                                    message: tr("Connection to the mail server timed out")
-                                        .to_owned(),
+                                    message: timeout_message.clone(),
                                 }),
                             }
                         })
@@ -418,16 +444,8 @@ impl Session {
             };
         };
 
-        let mut text = match message.parsed() {
-            Ok(parsed) => parsed
-                // Pusta część `text/plain` nie może blokować HTML-a.
-                //
-                // An empty text part must not hide the HTML alternative.
-                .body_text(0)
-                .filter(|text| !text.trim().is_empty())
-                .map(|text| text.into_owned())
-                .or_else(|| parsed.body_html(0).map(|html| html_to_text(&html)))
-                .unwrap_or_default(),
+        let (text, document) = match message.parsed() {
+            Ok(parsed) => message_content(parsed),
             Err(error) => {
                 return Reply::Error {
                     context: "message",
@@ -435,18 +453,6 @@ impl Session {
                 }
             }
         };
-
-        // Some senders label an HTML payload as `text/plain`; if the result
-        // still looks like a document, strip the tags instead of showing code.
-        //
-        // Niektórzy nadawcy oznaczają HTML jako `text/plain` — wtedy czyścimy
-        // znaczniki zamiast pokazywać kod.
-        if looks_like_html(&text) {
-            let converted = html_to_text(&text);
-            if !converted.trim().is_empty() {
-                text = converted;
-            }
-        }
 
         let attachments = match message.attachments() {
             Ok(attachments) => attachments
@@ -465,7 +471,11 @@ impl Session {
 
         Reply::Body {
             id: id.to_owned(),
-            body: MessageBody { text, attachments },
+            body: MessageBody {
+                text,
+                document,
+                attachments,
+            },
         }
     }
 
@@ -644,6 +654,7 @@ fn summaries(envelopes: impl Iterator<Item = email::envelope::Envelope>) -> Vec<
     let mut items: Vec<MessageSummary> = envelopes
         .map(|envelope| MessageSummary {
             id: envelope.id,
+            message_id: envelope.message_id,
             from_name: envelope.from.name.unwrap_or_default(),
             from_addr: envelope.from.addr,
             to_name: envelope.to.name.unwrap_or_default(),
@@ -663,133 +674,65 @@ fn summaries(envelopes: impl Iterator<Item = email::envelope::Envelope>) -> Vec<
     items
 }
 
-/// Czy tekst wygląda na dokument HTML (a nie zwykły tekst z `<`).
+/// Wybiera najlepszą reprezentację treści wiadomości.
 ///
-/// Detects a real HTML payload, not prose that happens to contain `<`.
-fn looks_like_html(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("</p>")
-        || lower.contains("</div>")
-        || lower.contains("</body>")
-        || lower.contains("</html>")
-        || lower.contains("</table>")
-        || lower.contains("</span>")
-        || lower.trim_start().starts_with("<!doctype html")
-}
+/// Preferuje prawdziwą część `text/plain`, a dla HTML buduje strukturalny
+/// dokument (`RichDocument`) oraz jego tekstowy odpowiednik. Wcześniejsze
+/// użycie `body_text(0)` dla wiadomości HTML-only uruchamiało uproszczony
+/// konwerter `mail-parser`, który przepuszczał CSS z `<style>` i gubił linki
+/// oraz tabele.
+fn message_content(parsed: &mail_parser::Message<'_>) -> (String, Option<RichDocument>) {
+    let plain = parsed
+        .text_body
+        .first()
+        .and_then(|id| parsed.parts.get(*id))
+        .and_then(|part| match &part.body {
+            mail_parser::PartType::Text(text) => Some(text.as_ref()),
+            _ => None,
+        })
+        .filter(|text| !text.trim().is_empty());
+    let html = parsed
+        .html_body
+        .first()
+        .and_then(|id| parsed.parts.get(*id))
+        .and_then(|part| match &part.body {
+            mail_parser::PartType::Html(html) => Some(html.as_ref()),
+            _ => None,
+        });
 
-/// Zamienia HTML na czytelny tekst, bez zewnętrznego parsera.
-///
-/// To nie jest renderer: usuwamy znaczniki, zostawiamy łamanie akapitów.
-/// Zdalne obrazy i skrypty i tak nie są pobierane — HTML nigdy nie idzie do UI.
-fn html_to_text(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
-    let lower = html.to_lowercase();
-    let mut index = 0;
-    // Znaczniki, których zawartość całkowicie pomijamy (skrypty, style, nagłówek).
-    let mut skip_until: Option<&'static str> = None;
-
-    while index < html.len() {
-        if let Some(end_tag) = skip_until {
-            match lower[index..].find(end_tag) {
-                Some(offset) => {
-                    index += offset + end_tag.len();
-                    skip_until = None;
-                }
-                None => break,
-            }
-            continue;
-        }
-
-        let rest = &html[index..];
-        if rest.starts_with('<') {
-            let end = rest
-                .find('>')
-                .map(|offset| offset + 1)
-                .unwrap_or(rest.len());
-            let tag = &lower[index..index + end];
-            if tag.starts_with("<script") {
-                skip_until = Some("</script>");
-            } else if tag.starts_with("<style") {
-                skip_until = Some("</style>");
-            } else if tag.starts_with("<head") {
-                skip_until = Some("</head>");
-            } else if tag.starts_with("<li") {
-                // Punkty listy: HTML ma je jako znaczniki, a tekst ma je pokazać.
-                //
-                // HTML list items become visible bullets in the plain-text view.
-                if !out.ends_with('\n') && !out.is_empty() {
-                    out.push('\n');
-                }
-                out.push_str("• ");
-            } else if tag.starts_with("<br")
-                || tag.starts_with("</p")
-                || tag.starts_with("</div")
-                || tag.starts_with("</li")
-                || tag.starts_with("</tr")
-                || tag.starts_with("</h1")
-                || tag.starts_with("</h2")
-                || tag.starts_with("</h3")
-            {
-                out.push('\n');
-            }
-            index += end;
-            continue;
-        }
-
-        let Some(ch) = rest.chars().next() else {
-            break;
-        };
-        if ch == '&' {
-            // Encje zamieniamy tylko najczęstsze; resztę zostawiamy jak jest.
-            let mut replaced = false;
-            for (entity, replacement) in [
-                ("&nbsp;", ' '),
-                ("&amp;", '&'),
-                ("&lt;", '<'),
-                ("&gt;", '>'),
-                ("&quot;", '"'),
-                ("&#39;", '\''),
-            ] {
-                if rest.starts_with(entity) {
-                    out.push(replacement);
-                    index += entity.len();
-                    replaced = true;
-                    break;
-                }
-            }
-            if replaced {
-                continue;
-            }
-        }
-        out.push(ch);
-        index += ch.len_utf8();
-    }
-
-    // Sprzątanie: maksymalnie dwie puste linie pod rząd, bez ogonów spacji
-    // i bez wielokrotnych spacji z HTML-a.
-    //
-    // Cleanup: at most two blank lines, no trailing spaces, collapsed HTML runs.
-    let mut cleaned = String::with_capacity(out.len());
-    let mut blank_run = 0;
-    for line in out.lines() {
-        let line = line.trim_end();
-        if line.trim().is_empty() {
-            blank_run += 1;
-            if blank_run > 2 {
-                continue;
-            }
-        } else {
-            blank_run = 0;
-        }
-        if line.trim().is_empty() {
-            cleaned.push('\n');
-        } else {
-            let compact = line.split_whitespace().collect::<Vec<_>>().join(" ");
-            cleaned.push_str(&compact);
-            cleaned.push('\n');
+    // Preferuj część HTML (sformatowana treść). `text/plain` zostaje jako
+    // tekst do cytowania/snippetu, a gdy HTML jest pusty — jako fallback.
+    let plain_looks_html = plain.is_some_and(looks_like_html);
+    let markup = html
+        .filter(|html| !html.trim().is_empty())
+        .or_else(|| plain.filter(|_| plain_looks_html));
+    if let Some(markup) = markup {
+        let document = parse_html(markup);
+        if !document.is_empty() {
+            let text = plain
+                .filter(|_| !plain_looks_html)
+                .map(str::to_owned)
+                .unwrap_or_else(|| document.to_text());
+            return (text, Some(document));
         }
     }
-    cleaned.trim().to_owned()
+    if let Some(plain) = plain {
+        return (plain.to_owned(), None);
+    }
+
+    // Ostatnia deska ratunku: część tylko w `text_body`/`html_body`.
+    let fallback = parsed
+        .body_text(0)
+        .map(|text| text.into_owned())
+        .or_else(|| parsed.body_html(0).map(|html| html_to_text(&html)))
+        .unwrap_or_default();
+    if looks_like_html(&fallback) {
+        let document = parse_html(&fallback);
+        if !document.is_empty() {
+            return (document.to_text(), Some(document));
+        }
+    }
+    (fallback, None)
 }
 
 /// Skraca treść do jednej linii listy (dla UI po pobraniu wiadomości).
@@ -800,6 +743,92 @@ pub fn summary_snippet(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn html_only_message_uses_our_converter_and_drops_style() {
+        let raw = "From: Discord <noreply@discord.com>\r\nMIME-Version: 1.0\r\n\
+Content-Type: text/html; charset=utf-8\r\n\r\n\
+<html><head><style>html, body, * { color: #1eb0f4; text-decoration: none; }</style></head>\
+<body><div>Masz nowe wiadomości</div><table><tr><td>Serwer</td><td>Kuzi Squad</td></tr></table></body></html>";
+        let parsed = mail_parser::MessageParser::new()
+            .parse(raw.as_bytes())
+            .unwrap();
+        let text = message_content(&parsed).0;
+        assert!(!text.is_empty());
+        assert!(!text.contains("text-decoration"), "{text}");
+        assert!(!text.contains("#1eb0f4"), "{text}");
+        assert!(text.contains("Masz nowe wiadomości"), "{text}");
+        assert!(text.contains("Serwer"), "{text}");
+        assert!(text.contains("Kuzi Squad"), "{text}");
+    }
+
+    #[test]
+    fn html_alternative_is_preferred_over_plain_for_display() {
+        let raw = "From: Ala <ala@example.org>\r\nMIME-Version: 1.0\r\n\
+Content-Type: multipart/alternative; boundary=\"b1\"\r\n\r\n\
+--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nWersja tekstowa\r\n\
+--b1\r\nContent-Type: text/html; charset=utf-8\r\n\r\n\
+<html><body><p><b>Wersja</b> HTML</p></body></html>\r\n\
+--b1--\r\n";
+        let parsed = mail_parser::MessageParser::new()
+            .parse(raw.as_bytes())
+            .unwrap();
+        let (text, document) = message_content(&parsed);
+        assert_eq!(text, "Wersja tekstowa");
+        let document = document.expect("dokument HTML");
+        assert!(
+            document.blocks.iter().any(|block| {
+                if let crate::html::Block::Paragraph(spans) = block {
+                    spans
+                        .iter()
+                        .any(|span| span.bold && span.text.contains("Wersja"))
+                } else {
+                    false
+                }
+            }),
+            "{:?}",
+            document.blocks
+        );
+    }
+
+    #[test]
+    fn style_in_body_and_head_is_skipped() {
+        let html = "<html><body><style>html, body, * { color: #1eb0f4; } a:hover { text-decoration: underline; }</style>\
+            <div>Masz następującą liczbę nowych wiadomości: 2</div></body></html>";
+        let text = html_to_text(html);
+        assert!(!text.contains("text-decoration"), "{text}");
+        assert!(!text.contains("#1eb0f4"), "{text}");
+        assert!(
+            text.contains("Masz następującą liczbę nowych wiadomości: 2"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn links_keep_their_urls_and_tables_keep_rows() {
+        let html = r#"<p>Odwiedź <a href="https://example.org/x?a=1&amp;b=2">naszą stronę</a>.</p>
+            <table><tr><th>Usługa</th><th>Cena</th></tr>
+            <tr><td>Hosting</td><td><div>10 zł</div></td></tr></table>"#;
+        let text = html_to_text(html);
+        assert!(
+            text.contains("naszą stronę (https://example.org/x?a=1&b=2)"),
+            "{text}"
+        );
+        assert!(text.contains("Usługa | Cena"), "{text}");
+        assert!(text.contains("Hosting | 10 zł"), "{text}");
+    }
+
+    #[test]
+    fn comments_numeric_entities_and_empty_links_are_handled() {
+        let html = "<!--[if mso]><p>ukryte</p><![endif]--><p>&#8211; &#x1F4E7; &nbsp; ok</p>\
+            <a href=\"https://example.org\"></a><a href=\"javascript:alert(1)\">klik</a>";
+        let text = html_to_text(html);
+        assert!(!text.contains("ukryte"), "{text}");
+        assert!(!text.contains("javascript:"), "{text}");
+        assert!(text.contains("– 📧"), "{text}");
+        assert!(text.contains("https://example.org"), "{text}");
+        assert!(text.contains("klik"), "{text}");
+    }
 
     #[test]
     fn html_to_text_keeps_paragraphs_and_drops_scripts() {

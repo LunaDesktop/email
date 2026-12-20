@@ -11,19 +11,27 @@ description = "Luna Mail — klasyczny klient poczty (IMAP/SMTP) dla środowiska
 resolver = "2"
 
 [dependencies]
-libluna-core = { path = "../../libluna/crates/libluna-core", version = "0.0.9" }
-libluna-i18n = { path = "../../libluna/crates/libluna-i18n", version = "0.0.9" }
-libluna-render = { path = "../../libluna/crates/libluna-render", version = "0.0.9" }
-libluna-platform = { path = "../../libluna/crates/libluna-platform", version = "0.0.9" }
-libluna-widgets = { path = "../../libluna/crates/libluna-widgets", version = "0.0.9" }
+libluna-core = { path = "../../libluna/crates/libluna-core", version = "0.1.0" }
+libluna-i18n = { package = "luna-i18n", path = "../../luna-i18n", version = "0.0.9" }
+libluna-render = { path = "../../libluna/crates/libluna-render", version = "0.1.0" }
+libluna-platform = { path = "../../libluna/crates/libluna-platform", version = "0.1.0" }
+libluna-widgets = { path = "../../libluna/crates/libluna-widgets", version = "0.1.0" }
 
 # Backend poczty (Pimalaya). `imap` daje odbiór i foldery, `smtp` wysyłkę.
 email-lib = { version = "0.27", features = ["imap", "smtp"] }
+# Dostęp do surowych części MIME (typ `text/plain` vs `text/html`).
+mail-parser = "0.9"
 # `PasswordConfig` opakowuje `Secret` z tej samej wersji — typ musi się zgadzać.
 secret-lib = { version = "1", default-features = false, features = ["command"] }
 # Budowanie nagłówków MIME do wysyłki.
 mail-builder = "0.3"
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+# Pobieranie zdalnych obrazów z maili (po zgodzie użytkownika).
+ureq = "3"
+# Dekodowanie obrazów JPEG.
+jpeg-decoder = { version = "0.3", default-features = false }
+# Lokalny czas wiadomości (`localtime_r`).
+libc = "0.2"
+tokio = { version = "1", features = ["rt", "sync", "time"] }
 # Powiadomienia systemowe przez sesyjną magistralę (serwer: luna-shell).
 zbus = { version = "5.19", features = ["blocking-api"] }
 
@@ -31,6 +39,7 @@ zbus = { version = "5.19", features = ["blocking-api"] }
 opt-level = 2
 
 [profile.dev]
+debug = "line-tables-only"
 opt-level = 1
 
 [profile.release]

@@ -4,13 +4,14 @@
 //! nie mogą się rozjechać z pikselami. Widok jest trójdzielny: foldery, lista
 //! wiadomości, podgląd — przy węższym oknie pasek boczny znika pierwszy.
 
+use std::time::{Duration, Instant};
+
 use libluna_core::style::weight;
 use libluna_core::{
     ButtonState, Event, IconTheme, Insets, KeyEvent, Point, PointerButton, Rect, Size, Theme,
     WindowEvent,
 };
-use libluna_i18n::{tr, tr_args};
-use libluna_render::{Scene, TextEngine};
+use libluna_render::{Scene, TextLayout};
 use libluna_widgets::{
     hover_fill, paint_icon, paint_icon_themed, wrap_text, Avatar, Button, ButtonVariant,
     ControlsSide, HeaderBar, IconName, PaintCtx, WindowControl,
@@ -18,6 +19,7 @@ use libluna_widgets::{
 
 use crate::app::{sender_initials, AccountField, App, ComposeField, Hit, View};
 use crate::model::{format_full_date, format_when, FolderKind};
+use crate::rich;
 
 /// Wysokość wiersza listy wiadomości (wspólna z przewijaniem i trafieniami).
 pub const MESSAGE_ROW_HEIGHT: f64 = 74.0;
@@ -28,6 +30,8 @@ const SIDEBAR_WIDTH: f64 = 220.0;
 const FOOTER_HEIGHT: f64 = 26.0;
 const BUTTON: f64 = 28.0;
 const PAD: f64 = 12.0;
+/// Próg gestu przesunięcia wiadomości (piksele gładzika).
+const SWIPE_THRESHOLD: f64 = 96.0;
 
 // Keysyms XKB.
 const KEY_ESCAPE: u32 = 0xff1b;
@@ -170,8 +174,9 @@ fn layout(app: &App, size: Size, theme: &Theme) -> Layout {
 }
 
 /// Rysuje całą klatkę.
-pub fn paint(app: &mut App, scene: &mut Scene, size: Size, theme: &Theme, text: &TextEngine) {
+pub fn paint(app: &mut App, scene: &mut Scene, size: Size, theme: &Theme, text: &dyn TextLayout) {
     app.hits.clear();
+    app.body_links.clear();
     let lay = layout(app, size, theme);
     scene.fill_rect(Rect::from_size(size), theme.colors.window_bg);
 
@@ -200,15 +205,28 @@ pub fn paint(app: &mut App, scene: &mut Scene, size: Size, theme: &Theme, text: 
             app.account_menu.paint(&mut ctx, panel);
         }
     }
+    if let Some(panel) = context_menu_panel(app, size, theme, text) {
+        app.context_menu.paint(&mut ctx, panel);
+    }
     paint_toast(app, &mut ctx, size);
     if app.attach_picker.is_some() {
         paint_attach_picker(app, &mut ctx, size);
     }
 }
 
-fn menu_panel(app: &App, anchor: Rect, size: Size, theme: &Theme, text: &TextEngine) -> Rect {
+fn menu_panel(app: &App, anchor: Rect, size: Size, theme: &Theme, text: &dyn TextLayout) -> Rect {
     let width = app.menu.width(text, theme).max(232.0);
     app.menu.place(anchor, width, Rect::from_size(size), theme)
+}
+
+fn context_menu_panel(app: &App, size: Size, theme: &Theme, text: &dyn TextLayout) -> Option<Rect> {
+    let position = app.context_menu_pos?;
+    let width = app.context_menu.width(text, theme).max(200.0);
+    let anchor = Rect::from_xywh(position.x, position.y, 1.0, 1.0);
+    Some(
+        app.context_menu
+            .place(anchor, width, Rect::from_size(size), theme),
+    )
 }
 
 /// Obszar kliknięcia wiersza konta w pasku bocznym.
@@ -228,7 +246,7 @@ fn account_menu_panel(
     lay: &Layout,
     size: Size,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
 ) -> Option<Rect> {
     let anchor = account_anchor(lay)?;
     let width = app.account_menu.width(text, theme).max(240.0);
@@ -251,7 +269,7 @@ fn paint_header(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, _size: Size) {
         let title = app
             .account()
             .map(|account| account.email.clone())
-            .unwrap_or_else(|| tr("Luna Mail").to_owned());
+            .unwrap_or_else(|| app.tr("Luna Mail").to_owned());
         ctx.label_left_fit(
             x,
             lay.header.center().y,
@@ -333,7 +351,7 @@ fn paint_sidebar(app: &mut App, ctx: &mut PaintCtx, lay: &Layout) {
     let label = app
         .account()
         .map(|account| account.label())
-        .unwrap_or_else(|| tr("Demo mode").to_owned());
+        .unwrap_or_else(|| app.tr("Demo mode").to_owned());
     Avatar::new(sender_initials_label(app)).paint(ctx, avatar_rect);
     let chevron = Rect::from_xywh(
         sidebar.right() - PAD - 14.0,
@@ -460,6 +478,14 @@ fn paint_list(app: &mut App, ctx: &mut PaintCtx, lay: &Layout) {
     if list.width() <= 0.0 {
         return;
     }
+    if app
+        .swipe_at
+        .is_some_and(|at| at.elapsed() >= Duration::from_millis(450))
+    {
+        app.swipe_dx = 0.0;
+        app.swipe_row = None;
+        app.swipe_at = None;
+    }
     let colors = ctx.theme.colors;
     ctx.scene.fill_rect(list, colors.view_bg);
     ctx.scene.fill_rect(
@@ -475,11 +501,11 @@ fn paint_list(app: &mut App, ctx: &mut PaintCtx, lay: &Layout) {
 
     if app.visible.is_empty() {
         let title = if app.loading {
-            tr("Loading messages…")
+            app.tr("Loading messages…")
         } else if app.search.is_empty() {
-            tr("No messages in this folder")
+            app.tr("No messages in this folder")
         } else {
-            tr("Nothing matches your search")
+            app.tr("Nothing matches your search")
         };
         ctx.scene.push_clip(list);
         let center = Point::new(list.center().x, list.center().y - 10.0);
@@ -611,6 +637,34 @@ fn paint_list(app: &mut App, ctx: &mut PaintCtx, lay: &Layout) {
             (right - text_x).max(0.0),
         );
 
+        // Podświetlenie gestu przesunięcia: w lewo = usuń, w prawo = archiwum.
+        if app.swipe_row == Some(visible_index) && app.swipe_dx.abs() > 0.0 {
+            let progress = (app.swipe_dx.abs() / SWIPE_THRESHOLD).clamp(0.0, 1.0);
+            let (icon, color, area) = if app.swipe_dx > 0.0 {
+                let w = row.width() * 0.22 * progress;
+                (
+                    IconName::Close,
+                    colors.error,
+                    Rect::from_xywh(row.right() - w, row.y(), w, row.height()),
+                )
+            } else {
+                let w = row.width() * 0.22 * progress;
+                (
+                    IconName::Archive,
+                    colors.accent,
+                    Rect::from_xywh(row.x(), row.y(), w, row.height()),
+                )
+            };
+            if area.width() > 0.0 {
+                ctx.scene.fill_rect(area, color.scale_alpha(0.75));
+                if progress > 0.35 {
+                    let icon_rect =
+                        Rect::from_xywh(area.center().x - 8.0, area.center().y - 8.0, 16.0, 16.0);
+                    paint_icon(ctx, icon, icon_rect, libluna_core::Color::WHITE);
+                }
+            }
+        }
+
         ctx.scene.fill_rect(
             Rect::from_xywh(row.x() + 10.0, row.bottom() - 1.0, row.width() - 20.0, 1.0),
             colors.border.scale_alpha(0.6),
@@ -641,7 +695,7 @@ fn paint_preview(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, _size: Size) {
         ctx.label_center(
             center.x,
             center.y - 20.0,
-            &tr("Select a message"),
+            &app.tr("Select a message"),
             ctx.theme.typography.heading.size,
             weight::BOLD,
             colors.dim_text,
@@ -649,13 +703,13 @@ fn paint_preview(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, _size: Size) {
         ctx.label_center(
             center.x,
             center.y + 4.0,
-            &tr("The message body will appear here"),
+            &app.tr("The message body will appear here"),
             ctx.theme.typography.body.size,
             weight::NORMAL,
             colors.dim_text,
         );
         if app.demo {
-            let label = tr("Configure an account to use real mail");
+            let label = app.tr("Configure an account to use real mail");
             let button = Button::new(label).variant(ButtonVariant::Suggested);
             let w = button.width(ctx.text, ctx.theme);
             let h = button.height(ctx.theme);
@@ -705,7 +759,7 @@ fn paint_preview(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, _size: Size) {
     let to = if message.to_addr.is_empty() {
         String::new()
     } else {
-        format!("{}: {}", tr("To"), message.to_addr)
+        format!("{}: {}", app.tr("To"), message.to_addr)
     };
     ctx.label_left_fit(
         avatar_rect.right() + 8.0,
@@ -727,8 +781,8 @@ fn paint_preview(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, _size: Size) {
     y += 38.0;
 
     // Przyciski odpowiedzi i przekazania.
-    let reply = Button::new(tr("Reply")).variant(ButtonVariant::Flat);
-    let forward = Button::new(tr("Forward")).variant(ButtonVariant::Flat);
+    let reply = Button::new(app.tr("Reply")).variant(ButtonVariant::Flat);
+    let forward = Button::new(app.tr("Forward")).variant(ButtonVariant::Flat);
     let h = reply.height(ctx.theme);
     let forward_w = forward.width(ctx.text, ctx.theme);
     let reply_w = reply.width(ctx.text, ctx.theme);
@@ -746,6 +800,64 @@ fn paint_preview(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, _size: Size) {
     );
     y += 10.0;
 
+    let remote_images = app
+        .open_body
+        .as_ref()
+        .and_then(|body| body.document.as_ref())
+        .map(|document| document.remote_images())
+        .unwrap_or_default();
+    let images_key = format!("{}/{}", app.folder_name(), message.id);
+    let images_allowed = app.images_allowed.contains(&images_key);
+    if !remote_images.is_empty() && (!images_allowed || app.images_loading) {
+        let bar_h = if images_allowed { 30.0 } else { 56.0 };
+        let bar = Rect::from_xywh(inner_x, y, (inner_right - inner_x).max(0.0), bar_h);
+        ctx.scene
+            .fill_rounded_rect(bar, ctx.theme.radius.small, colors.shade);
+        ctx.scene
+            .stroke_rounded_rect(bar, ctx.theme.radius.small, 1.0, colors.border);
+        if images_allowed {
+            ctx.label_left(
+                bar.x() + 10.0,
+                bar.center().y,
+                &app.tr("Loading remote images…"),
+                ctx.theme.typography.caption.size,
+                weight::NORMAL,
+                colors.dim_text,
+            );
+        } else {
+            let icon = Rect::from_xywh(bar.x() + 10.0, bar.y() + 12.0, 16.0, 16.0);
+            paint_icon(ctx, IconName::ImageOff, icon, colors.accent);
+            let button = Button::new(app.tr("Load images")).variant(ButtonVariant::Suggested);
+            let bw = button.width(ctx.text, ctx.theme);
+            let bh = button.height(ctx.theme);
+            let button_rect =
+                Rect::from_xywh(bar.right() - 10.0 - bw, bar.center().y - bh / 2.0, bw, bh);
+            let text_x = icon.right() + 8.0;
+            let text_w = (button_rect.x() - 8.0 - text_x).max(0.0);
+            ctx.label_left_fit(
+                text_x,
+                bar.y() + 17.0,
+                &app.tr("Remote images are blocked"),
+                ctx.theme.typography.body.size,
+                weight::BOLD,
+                colors.text,
+                text_w,
+            );
+            ctx.label_left_fit(
+                text_x,
+                bar.y() + 36.0,
+                &app.tr("Loading them reveals your IP address and lets the sender track that you opened the message"),
+                ctx.theme.typography.caption.size,
+                weight::NORMAL,
+                colors.dim_text,
+                text_w,
+            );
+            button.paint(ctx, button_rect);
+            app.hits.push((Hit::LoadImages, button_rect));
+        }
+        y += bar_h + 8.0;
+    }
+
     let body_rect = Rect::from_xywh(
         inner_x,
         y,
@@ -758,7 +870,7 @@ fn paint_preview(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, _size: Size) {
         ctx.label_left(
             body_rect.x(),
             body_rect.y() + 10.0,
-            &tr("Loading message…"),
+            &app.tr("Loading message…"),
             ctx.theme.typography.body.size,
             weight::NORMAL,
             colors.dim_text,
@@ -769,52 +881,96 @@ fn paint_preview(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, _size: Size) {
     let body = app.open_body.clone().unwrap_or_default();
     let body_size = ctx.theme.typography.body.size;
     let line_height = ctx.theme.typography.body.line_height;
-    let text_content = if body.text.trim().is_empty() {
-        tr("This message has no plain-text content.").to_owned()
+    // Awaryjnie parsujemy HTML także z samego `text` (gdy backend oddał sam
+    // tekst ze znacznikami) — podgląd zawsze próbuje pokazać sformatowaną treść.
+    let derived_document = if body.document.is_none() && crate::html::looks_like_html(&body.text) {
+        let parsed = crate::html::parse_html(&body.text);
+        (!parsed.is_empty()).then_some(parsed)
     } else {
-        body.text.clone()
+        None
     };
-    let lines = wrap_text(
-        &text_content,
-        body_rect.width(),
-        body_size,
-        weight::NORMAL,
-        ctx.text,
-    );
+    let rich = body
+        .document
+        .as_ref()
+        .or(derived_document.as_ref())
+        .filter(|document| !document.blocks.is_empty())
+        .map(|document| {
+            rich::layout(
+                document,
+                body_rect.width(),
+                ctx.theme,
+                ctx.text,
+                &app.image_cache,
+                &app.i18n().borrow(),
+            )
+        });
+    let lines = if rich.is_none() {
+        let text_content = if body.text.trim().is_empty() {
+            app.tr("This message has no plain-text content.").to_owned()
+        } else {
+            body.text.clone()
+        };
+        wrap_text(
+            &text_content,
+            body_rect.width(),
+            body_size,
+            weight::NORMAL,
+            ctx.text,
+        )
+    } else {
+        Vec::new()
+    };
+    let body_height = rich
+        .as_ref()
+        .map(|layout| layout.height)
+        .unwrap_or(lines.len() as f64 * line_height);
     let attachments_h = if body.attachments.is_empty() {
         0.0
     } else {
         26.0 + body.attachments.len() as f64 * 26.0
     };
-    let content_h = lines.len() as f64 * line_height + attachments_h + 12.0;
+    let content_h = body_height + attachments_h + 12.0;
     let max_scroll = (content_h - body_rect.height()).max(0.0);
     app.body_scroll = app.body_scroll.clamp(0.0, max_scroll);
 
     ctx.scene.push_clip(body_rect);
-    let mut line_y = body_rect.y() - app.body_scroll;
-    for line in &lines {
-        if line_y + line_height >= body_rect.y() && line_y <= body_rect.bottom() {
-            // Linie cytowane (`> …`) przygaszamy i wcinamy lekkim paskiem.
-            //
-            // Quoted lines (`> …`) are dimmed; keeps long threads readable.
-            let quoted = line.trim_start().starts_with('>');
-            ctx.label_left(
-                body_rect.x(),
-                line_y + line_height * 0.5,
-                line,
-                body_size,
-                weight::NORMAL,
-                if quoted { colors.dim_text } else { colors.text },
-            );
+    let mut body_bottom_y = body_rect.y() - app.body_scroll + body_height;
+    if let Some(layout) = &rich {
+        layout.paint(
+            ctx,
+            body_rect.x(),
+            body_rect.y(),
+            app.body_scroll,
+            body_rect,
+            &mut app.body_links,
+        );
+    } else {
+        let mut line_y = body_rect.y() - app.body_scroll;
+        for line in &lines {
+            if line_y + line_height >= body_rect.y() && line_y <= body_rect.bottom() {
+                // Linie cytowane (`> …`) przygaszamy i wcinamy lekkim paskiem.
+                //
+                // Quoted lines (`> …`) are dimmed; keeps long threads readable.
+                let quoted = line.trim_start().starts_with('>');
+                ctx.label_left(
+                    body_rect.x(),
+                    line_y + line_height * 0.5,
+                    line,
+                    body_size,
+                    weight::NORMAL,
+                    if quoted { colors.dim_text } else { colors.text },
+                );
+            }
+            line_y += line_height;
         }
-        line_y += line_height;
+        body_bottom_y = line_y;
     }
     if !body.attachments.is_empty() {
-        let mut attach_y = line_y + 8.0;
+        let mut attach_y = body_bottom_y + 8.0;
         ctx.label_left(
             body_rect.x(),
             attach_y + 6.0,
-            &tr("Attachments"),
+            &app.tr("Attachments"),
             ctx.theme.typography.caption.size,
             weight::BOLD,
             colors.dim_text,
@@ -823,7 +979,7 @@ fn paint_preview(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, _size: Size) {
         for (index, attachment) in body.attachments.iter().enumerate() {
             let row = Rect::from_xywh(body_rect.x(), attach_y, body_rect.width(), 24.0);
             let icon = Rect::from_xywh(row.x(), row.y() + 5.0, 14.0, 14.0);
-            paint_icon(ctx, IconName::Document, icon, colors.accent);
+            paint_icon(ctx, IconName::Attachment, icon, colors.accent);
             let label = format!("{}  ·  {}", attachment.name, attachment.size_label());
             ctx.label_left_fit(
                 icon.right() + 6.0,
@@ -886,13 +1042,13 @@ fn paint_footer(app: &mut App, ctx: &mut PaintCtx, lay: &Layout) {
         colors.border,
     );
     let count = app.visible.len();
-    let total = format!("{count} {}", tr("messages"));
+    let total = format!("{count} {}", app.tr("messages"));
     let status = if app.demo {
         format!(
             "{}  ·  {}  ·  {}",
-            tr("Demo mode"),
+            app.tr("Demo mode"),
             total,
-            tr("Configure an account")
+            app.tr("Configure an account")
         )
     } else {
         let unread = app
@@ -908,7 +1064,7 @@ fn paint_footer(app: &mut App, ctx: &mut PaintCtx, lay: &Layout) {
                 .unwrap_or_default(),
             total,
             unread,
-            tr("unread")
+            app.tr("unread")
         )
     };
     ctx.label_left_fit(
@@ -934,7 +1090,7 @@ fn paint_compose(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, size: Size) {
     ctx.label_left(
         inner.x(),
         inner.y() + 6.0,
-        &tr("New message"),
+        &app.tr("New message"),
         ctx.theme.typography.heading.size,
         weight::BOLD,
         colors.text,
@@ -947,9 +1103,10 @@ fn paint_compose(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, size: Size) {
     let input_w = (inner.right() - input_x).max(0.0);
 
     let rows = [
-        (tr("To:"), 0usize),
-        (tr("Cc:"), 1usize),
-        (tr("Subject:"), 2usize),
+        (app.tr("To:"), 0usize),
+        (app.tr("Cc:"), 1usize),
+        (app.tr("Bcc:"), 2usize),
+        (app.tr("Subject:"), 3usize),
     ];
     for (label, index) in rows {
         ctx.label_left(
@@ -964,11 +1121,13 @@ fn paint_compose(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, size: Size) {
         match index {
             0 => app.compose.to.paint(ctx, rect),
             1 => app.compose.cc.paint(ctx, rect),
+            2 => app.compose.bcc.paint(ctx, rect),
             _ => app.compose.subject.paint(ctx, rect),
         }
         let field = match index {
             0 => ComposeField::To,
             1 => ComposeField::Cc,
+            2 => ComposeField::Bcc,
             _ => ComposeField::Subject,
         };
         app.hits.push((Hit::ComposeField(field), rect));
@@ -979,7 +1138,7 @@ fn paint_compose(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, size: Size) {
         ctx.label_left(
             inner.x(),
             y + 4.0,
-            &tr(error),
+            &app.tr(error),
             ctx.theme.typography.caption.size,
             weight::NORMAL,
             colors.error,
@@ -1038,7 +1197,7 @@ fn paint_compose(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, size: Size) {
         ctx.label_left(
             inner.x(),
             y + 8.0,
-            &tr_args(
+            &app.tr_args(
                 "+{n} more",
                 &[("n", &(app.compose.attachments.len() - 4).to_string())],
             ),
@@ -1050,14 +1209,14 @@ fn paint_compose(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, size: Size) {
 
     // Przyciski.
     let send = Button::new(if app.compose.sending {
-        tr("Sending…")
+        app.tr("Sending…")
     } else {
-        tr("Send")
+        app.tr("Send")
     })
     .variant(ButtonVariant::Suggested)
     .enabled(!app.compose.sending);
-    let cancel = Button::new(tr("Cancel"));
-    let attach = Button::new(tr("Attach"));
+    let cancel = Button::new(app.tr("Cancel"));
+    let attach = Button::new(app.tr("Attach"));
     let y = inner.bottom() - buttons_h;
     let send_w = send.width(ctx.text, ctx.theme);
     let cancel_w = cancel.width(ctx.text, ctx.theme);
@@ -1075,7 +1234,7 @@ fn paint_compose(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, size: Size) {
     ctx.label_left(
         attach_rect.right() + 10.0,
         y + buttons_h / 2.0,
-        &tr("Ctrl+Enter sends · Esc returns"),
+        &app.tr("Ctrl+Enter sends · Esc returns"),
         ctx.theme.typography.caption.size,
         weight::NORMAL,
         colors.dim_text,
@@ -1096,7 +1255,7 @@ fn paint_account(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, size: Size) {
     ctx.label_left(
         inner.x(),
         inner.y() + 6.0,
-        &tr("Account settings"),
+        &app.tr("Account settings"),
         ctx.theme.typography.heading.size,
         weight::BOLD,
         colors.text,
@@ -1104,7 +1263,7 @@ fn paint_account(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, size: Size) {
     ctx.label_left(
         inner.x(),
         inner.y() + 28.0,
-        &tr("Use an app password if your provider requires it"),
+        &app.tr("Use an app password if your provider requires it"),
         ctx.theme.typography.caption.size,
         weight::NORMAL,
         colors.dim_text,
@@ -1128,28 +1287,28 @@ fn paint_account(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, size: Size) {
         );
     };
 
-    row(ctx, y, &tr("E-mail address"));
+    row(ctx, y, &app.tr("E-mail address"));
     let email_rect = Rect::from_xywh(input_x, y, input_w, field_h);
     app.account_form.email.paint(ctx, email_rect);
     app.hits
         .push((Hit::AccountField(AccountField::Email), email_rect));
     y += field_h + 8.0;
 
-    row(ctx, y, &tr("Display name"));
+    row(ctx, y, &app.tr("Display name"));
     let display_rect = Rect::from_xywh(input_x, y, input_w, field_h);
     app.account_form.display.paint(ctx, display_rect);
     app.hits
         .push((Hit::AccountField(AccountField::Display), display_rect));
     y += field_h + 8.0;
 
-    row(ctx, y, &tr("Login"));
+    row(ctx, y, &app.tr("Login"));
     let login_rect = Rect::from_xywh(input_x, y, input_w, field_h);
     app.account_form.login.paint(ctx, login_rect);
     app.hits
         .push((Hit::AccountField(AccountField::Login), login_rect));
     y += field_h + 8.0;
 
-    row(ctx, y, &tr("Password"));
+    row(ctx, y, &app.tr("Password"));
     let password_rect = Rect::from_xywh(input_x, y, input_w, field_h);
     app.account_form.password.paint(ctx, password_rect);
     app.hits
@@ -1163,7 +1322,7 @@ fn paint_account(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, size: Size) {
     y += field_h + 8.0;
 
     // IMAP: host + port.
-    row(ctx, y, &tr("IMAP server"));
+    row(ctx, y, &app.tr("IMAP server"));
     let imap_host_rect = Rect::from_xywh(input_x, y, input_w - port_w - 8.0, field_h);
     let imap_port_rect = Rect::from_xywh(inner.right() - port_w, y, port_w, field_h);
     app.account_form.imap_host.paint(ctx, imap_host_rect);
@@ -1174,7 +1333,7 @@ fn paint_account(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, size: Size) {
         .push((Hit::AccountField(AccountField::ImapPort), imap_port_rect));
     y += field_h + 8.0;
 
-    row(ctx, y, &tr("SMTP server"));
+    row(ctx, y, &app.tr("SMTP server"));
     let smtp_host_rect = Rect::from_xywh(input_x, y, input_w - port_w - 8.0, field_h);
     let smtp_port_rect = Rect::from_xywh(inner.right() - port_w, y, port_w, field_h);
     app.account_form.smtp_host.paint(ctx, smtp_host_rect);
@@ -1199,9 +1358,9 @@ fn paint_account(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, size: Size) {
 
     let buttons_h = ctx.theme.metrics.button.height;
     let y = inner.bottom() - buttons_h;
-    let save = Button::new(tr("Save")).variant(ButtonVariant::Suggested);
-    let cancel = Button::new(tr("Cancel"));
-    let detect = Button::new(tr("Detect settings"));
+    let save = Button::new(app.tr("Save")).variant(ButtonVariant::Suggested);
+    let cancel = Button::new(app.tr("Cancel"));
+    let detect = Button::new(app.tr("Detect settings"));
     let save_w = save.width(ctx.text, ctx.theme);
     let cancel_w = cancel.width(ctx.text, ctx.theme);
     let detect_w = detect.width(ctx.text, ctx.theme);
@@ -1211,9 +1370,9 @@ fn paint_account(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, size: Size) {
     let mut left = inner.x();
     if app.store.active_account().is_some() {
         let remove = Button::new(if app.account_form.confirm_remove {
-            tr("Confirm removal")
+            app.tr("Confirm removal")
         } else {
-            tr("Remove account")
+            app.tr("Remove account")
         })
         .variant(ButtonVariant::Destructive);
         let remove_w = remove.width(ctx.text, ctx.theme);
@@ -1280,7 +1439,7 @@ fn paint_about(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, size: Size) {
     ctx.label_center(
         center.x,
         card.y() + 162.0,
-        &tr("A classic mail client for the Luna desktop"),
+        &app.tr("A classic mail client for the Luna desktop"),
         ctx.theme.typography.body.size,
         weight::NORMAL,
         colors.text,
@@ -1302,7 +1461,7 @@ fn paint_about(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, size: Size) {
         colors.accent,
     );
 
-    let close = Button::new(tr("Close dialog")).variant(ButtonVariant::Suggested);
+    let close = Button::new(app.tr("Close dialog")).variant(ButtonVariant::Suggested);
     let w = close.width(ctx.text, ctx.theme);
     let h = close.height(ctx.theme);
     let rect = Rect::from_xywh(center.x - w / 2.0, card.bottom() - h - 20.0, w, h);
@@ -1406,7 +1565,7 @@ fn paint_attach_picker(app: &App, ctx: &mut PaintCtx, size: Size) {
     ctx.label_left(
         panel.x() + 16.0,
         panel.y() + 20.0,
-        &tr("Attach files"),
+        &app.tr("Attach files"),
         body,
         weight::BOLD,
         colors.text,
@@ -1464,7 +1623,7 @@ fn paint_attach_picker(app: &App, ctx: &mut PaintCtx, size: Size) {
 
     let hint = match &picker.error {
         Some(error) => error.clone(),
-        None => tr("Click a file to attach · Esc to close"),
+        None => app.tr("Click a file to attach · Esc to close"),
     };
     ctx.label_left_fit(
         panel.x() + 16.0,
@@ -1563,7 +1722,7 @@ pub fn handle_events(
     events: &[Event],
     size: Size,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
 ) {
     let lay = layout(app, size, theme);
     for event in events {
@@ -1572,7 +1731,10 @@ pub fn handle_events(
             continue;
         }
         match event {
-            Event::Scroll(scroll) => handle_scroll(app, scroll.dy, scroll.position, &lay),
+            Event::Scroll(scroll) => {
+                app.close_message_menu();
+                handle_scroll(app, scroll.dx, scroll.dy, scroll.position, &lay);
+            }
             Event::PointerMotion { position, .. } => {
                 app.pointer = Some(*position);
                 if app.search.take_window_drag(*position, 5.0) {
@@ -1584,11 +1746,28 @@ pub fn handle_events(
                     let panel = menu_panel(app, lay.menu_btn, size, theme, text);
                     app.menu.hover_at(panel, Some(*position), theme);
                 }
+                if let Some(panel) = context_menu_panel(app, size, theme, text) {
+                    app.context_menu.hover_at(panel, Some(*position), theme);
+                }
             }
             Event::PointerLeave => {
                 app.pointer = None;
                 app.controls_hover = None;
                 app.menu.set_hovered(None);
+                app.context_menu.set_hovered(None);
+            }
+            Event::PointerButton(button)
+                if button.button == PointerButton::Right
+                    && button.state == ButtonState::Pressed =>
+            {
+                if app.view == View::Mail {
+                    if let Some(index) = message_row_at(app, button.position) {
+                        app.select(index);
+                        app.open_message_menu(button.position);
+                    } else {
+                        app.close_message_menu();
+                    }
+                }
             }
             Event::PointerButton(button)
                 if button.button == PointerButton::Middle
@@ -1654,7 +1833,11 @@ pub fn handle_events(
     }
 }
 
-fn handle_scroll(app: &mut App, dy: f64, position: Point, lay: &Layout) {
+fn handle_scroll(app: &mut App, dx: f64, dy: f64, position: Point, lay: &Layout) {
+    if dx.abs() > 0.0 {
+        handle_message_swipe(app, dx, position);
+        return;
+    }
     match app.view {
         View::Mail => {
             if lay.list.contains(position) {
@@ -1675,13 +1858,50 @@ fn handle_scroll(app: &mut App, dy: f64, position: Point, lay: &Layout) {
     }
 }
 
+fn message_row_at(app: &App, position: Point) -> Option<usize> {
+    app.hits.iter().rev().find_map(|(hit, rect)| match hit {
+        Hit::Message(index) if rect.contains(position) => Some(*index),
+        _ => None,
+    })
+}
+
+fn handle_message_swipe(app: &mut App, dx: f64, position: Point) {
+    if app.view != View::Mail {
+        return;
+    }
+    let Some(index) = message_row_at(app, position) else {
+        return;
+    };
+    if app
+        .swipe_cooldown_until
+        .is_some_and(|until| Instant::now() < until)
+    {
+        return;
+    }
+    app.swipe_row = Some(index);
+    app.swipe_dx = dx;
+    app.swipe_at = Some(Instant::now());
+    if dx.abs() >= SWIPE_THRESHOLD {
+        app.swipe_dx = 0.0;
+        app.swipe_row = None;
+        app.swipe_at = None;
+        app.swipe_cooldown_until = Some(Instant::now() + Duration::from_millis(450));
+        app.select(index);
+        if dx > 0.0 {
+            app.delete_selected();
+        } else {
+            app.archive_selected();
+        }
+    }
+}
+
 fn handle_click(
     app: &mut App,
     position: Point,
     lay: &Layout,
     size: Size,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     extend_selection: bool,
 ) {
     // Kontrolki okna mają zawsze pierwszeństwo.
@@ -1693,6 +1913,16 @@ fn handle_click(
             WindowControl::Close => app.pending_close = true,
         }
         return;
+    }
+
+    if let Some(panel) = context_menu_panel(app, size, theme, text) {
+        if panel.contains(position) {
+            if let Some(index) = app.context_menu.click_at(panel, position, theme) {
+                app.context_menu_action(index);
+            }
+            return;
+        }
+        app.close_message_menu();
     }
 
     // Menu kont z paska bocznego jest nad treścią, ale pod kontrolkami okna.
@@ -1789,6 +2019,19 @@ fn handle_click(
         }
     }
 
+    if app.view == View::Mail {
+        if let Some((_, url)) = app
+            .body_links
+            .iter()
+            .rev()
+            .find(|(rect, _)| rect.contains(position))
+            .cloned()
+        {
+            app.open_link(&url);
+            return;
+        }
+    }
+
     // Trafienia z poprzedniej klatki (foldery, wiadomości, przyciski kart).
     if let Some((hit, rect)) = app
         .hits
@@ -1819,9 +2062,11 @@ fn handle_click(
                     .cloned()
                 {
                     match crate::app::save_attachment(&attachment) {
-                        Ok(path) => {
-                            app.notify(format!("{}: {}", tr("Saved attachment"), path.display()))
-                        }
+                        Ok(path) => app.notify(format!(
+                            "{}: {}",
+                            app.tr("Saved attachment"),
+                            path.display()
+                        )),
                         Err(message) => app.notify(message),
                     }
                 }
@@ -1842,6 +2087,11 @@ fn handle_click(
                     ComposeField::Cc => {
                         app.compose
                             .cc
+                            .place_cursor(rect, theme, text, position, extend_selection);
+                    }
+                    ComposeField::Bcc => {
+                        app.compose
+                            .bcc
                             .place_cursor(rect, theme, text, position, extend_selection);
                     }
                     ComposeField::Subject => {
@@ -1957,7 +2207,7 @@ fn handle_click(
                 } else {
                     app.account_form.confirm_remove = true;
                     app.account_form.message =
-                        Some(tr("Click again to remove this account").to_owned());
+                        Some(app.tr("Click again to remove this account").to_owned());
                 }
             }
             Hit::AccountSave => app.save_account(),
@@ -1974,6 +2224,7 @@ fn handle_click(
             Hit::RetryConnect | Hit::Configure => app.open_account_settings(),
             Hit::Reply => app.compose_reply(),
             Hit::Forward => app.compose_forward(),
+            Hit::LoadImages => app.load_current_images(),
         }
         return;
     }
@@ -2016,7 +2267,7 @@ fn handle_text(app: &mut App, typed: &str) {
     }
 }
 
-fn handle_key(app: &mut App, key: &KeyEvent, theme: &Theme, text: &TextEngine) {
+fn handle_key(app: &mut App, key: &KeyEvent, theme: &Theme, text: &dyn TextLayout) {
     let ctrl = key.modifiers.ctrl;
     let shift = key.modifiers.shift;
 
@@ -2109,7 +2360,7 @@ fn handle_key(app: &mut App, key: &KeyEvent, theme: &Theme, text: &TextEngine) {
     }
 }
 
-fn handle_compose_key(app: &mut App, key: &KeyEvent, theme: &Theme, text: &TextEngine) {
+fn handle_compose_key(app: &mut App, key: &KeyEvent, theme: &Theme, text: &dyn TextLayout) {
     let shift = key.modifiers.shift;
     match key.keysym {
         KEY_ESCAPE => app.close_compose(),
@@ -2238,13 +2489,15 @@ fn handle_mail_key(app: &mut App, key: &KeyEvent) {
 mod tests {
     use super::*;
     use crate::app::App;
-    use libluna_i18n::set_locale;
-    use libluna_i18n::Locale;
+    use libluna_i18n::LunaI18n;
+    use libluna_render::TextEngine;
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
     fn setup() -> (App, Theme) {
-        set_locale(Locale::new("pl"));
-        // `App::demo()` nie czyta `~/.config` i nie uruchamia wątku sieciowego.
-        let mut app = App::demo();
+        // `App::demo_with_i18n` nie czyta `~/.config` i nie uruchamia wątku sieciowego.
+        let i18n = Rc::new(RefCell::new(crate::i18n::new("pl")));
+        let mut app = App::demo_with_i18n(i18n);
         app.load_demo();
         (app, Theme::dark())
     }
@@ -2476,5 +2729,153 @@ mod tests {
         );
         app.insert_text("Y");
         assert_eq!(app.account_form.email.text(), "Xabcdef@example.orgY");
+    }
+
+    #[test]
+    fn remote_images_show_information_bar_and_load_action() {
+        let (mut app, theme) = setup();
+        let document = crate::html::parse_html(
+            "<p>Treść</p><img src=\"https://example.org/zdjecie.png\" alt=\"Zdjęcie\" width=\"320\">",
+        );
+        let text = document.to_text();
+        app.open_body = Some(crate::model::MessageBody {
+            text,
+            document: Some(document),
+            attachments: Vec::new(),
+        });
+        let text_engine = TextEngine::system();
+        let mut scene = Scene::new();
+        let size = Size::new(1080.0, 720.0);
+        paint(&mut app, &mut scene, size, &theme, &text_engine);
+        assert!(app.hits.iter().any(|(hit, _)| *hit == Hit::LoadImages));
+
+        let key = format!(
+            "{}/{}",
+            app.folder_name(),
+            app.selected_message_id().expect("wybrana wiadomość")
+        );
+        app.images_allowed.insert(key);
+        let mut scene = Scene::new();
+        paint(&mut app, &mut scene, size, &theme, &text_engine);
+        assert!(!app.hits.iter().any(|(hit, _)| *hit == Hit::LoadImages));
+    }
+
+    #[test]
+    fn rich_html_body_paints_clickable_links_inside_preview() {
+        let (mut app, theme) = setup();
+        let document = crate::html::parse_html(
+            "<p>Zobacz <a href=\"https://example.org/artykul\">stronę</a>.</p>\
+             <table><tr><th>Usługa</th><th>Cena</th></tr>\
+             <tr><td>Hosting</td><td><a href=\"https://example.org/cennik\">10 zł</a></td></tr></table>",
+        );
+        let text = document.to_text();
+        app.open_body = Some(crate::model::MessageBody {
+            text,
+            document: Some(document),
+            attachments: Vec::new(),
+        });
+        app.body_scroll = 0.0;
+        let text_engine = TextEngine::system();
+        let mut scene = Scene::new();
+        let size = Size::new(1080.0, 720.0);
+        paint(&mut app, &mut scene, size, &theme, &text_engine);
+
+        assert!(app
+            .body_links
+            .iter()
+            .any(|(_, url)| url == "https://example.org/artykul"));
+        assert!(app
+            .body_links
+            .iter()
+            .any(|(_, url)| url == "https://example.org/cennik"));
+        let lay = layout(&app, size, &theme);
+        assert!(app
+            .body_links
+            .iter()
+            .all(|(rect, _)| !rect.is_empty() && lay.preview.contains(rect.center())));
+    }
+
+    #[test]
+    fn right_click_on_message_opens_context_menu() {
+        let (mut app, theme) = setup();
+        let text = TextEngine::system();
+        let size = Size::new(1080.0, 720.0);
+        let mut scene = Scene::new();
+        paint(&mut app, &mut scene, size, &theme, &text);
+        let row_center = app
+            .hits
+            .iter()
+            .find_map(|(hit, rect)| (*hit == Hit::Message(1)).then(|| rect.center()))
+            .expect("wiersz wiadomości");
+        let event = Event::PointerButton(libluna_core::PointerEvent {
+            position: row_center,
+            button: PointerButton::Right,
+            state: ButtonState::Pressed,
+            modifiers: libluna_core::Modifiers::NONE,
+        });
+        handle_events(&mut app, &[event], size, &theme, &text);
+        assert!(app.context_menu_pos.is_some());
+        assert_eq!(app.selected, 1);
+    }
+
+    #[test]
+    fn preview_parses_html_even_when_backend_returns_only_text() {
+        let (mut app, theme) = setup();
+        app.open_body = Some(crate::model::MessageBody {
+            text: "<!DOCTYPE html><html><body><p>Treść <a href=\"https://example.org\">link</a></p></body></html>"
+                .to_owned(),
+            document: None,
+            attachments: Vec::new(),
+        });
+        let text_engine = TextEngine::system();
+        let mut scene = Scene::new();
+        let size = Size::new(1080.0, 720.0);
+        paint(&mut app, &mut scene, size, &theme, &text_engine);
+        assert!(app
+            .body_links
+            .iter()
+            .any(|(_, url)| url == "https://example.org"));
+    }
+
+    #[test]
+    fn horizontal_swipe_deletes_or_archives_message() {
+        let (mut app, theme) = setup();
+        let text = TextEngine::system();
+        let size = Size::new(1080.0, 720.0);
+        let mut scene = Scene::new();
+        paint(&mut app, &mut scene, size, &theme, &text);
+        let row_center = app
+            .hits
+            .iter()
+            .find_map(|(hit, rect)| (*hit == Hit::Message(0)).then(|| rect.center()))
+            .expect("wiersz wiadomości");
+        let before = app.messages.len();
+        let swipe_left = Event::Scroll(libluna_core::ScrollEvent {
+            position: row_center,
+            dx: 120.0,
+            dy: 0.0,
+            ..Default::default()
+        });
+        handle_events(&mut app, &[swipe_left], size, &theme, &text);
+        assert_eq!(app.messages.len(), before - 1);
+
+        // Drugi gest (w prawo) archiwizuje wiadomość (nowy egzemplarz = brak cooldownu).
+        let (mut app, theme) = setup();
+        let mut scene = Scene::new();
+        paint(&mut app, &mut scene, size, &theme, &text);
+        let row_center = app
+            .hits
+            .iter()
+            .find_map(|(hit, rect)| (*hit == Hit::Message(0)).then(|| rect.center()))
+            .expect("wiersz wiadomości");
+        let before = app.messages.len();
+        let swipe_right = Event::Scroll(libluna_core::ScrollEvent {
+            position: row_center,
+            dx: -120.0,
+            dy: 0.0,
+            ..Default::default()
+        });
+        handle_events(&mut app, &[swipe_right], size, &theme, &text);
+        assert_eq!(app.messages.len(), before - 1);
     }
 }

@@ -4,12 +4,14 @@
 //! → `docs/images/email-inbox.png`, `email-compose.png`, `email-account.png`,
 //!   `email-about.png`, `email-narrow.png`.
 
+use std::cell::RefCell;
 use std::error::Error;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use libluna_core::{Size, Theme};
-use libluna_i18n::{set_locale, Locale};
-use libluna_render::{Scene, SoftwareRenderer, TextEngine};
+use libluna_i18n::LunaI18n;
+use libluna_render::{Scene, SoftwareRenderer, TextEngine, TextLayout};
 use luna_email::account::Account;
 use luna_email::app::{App, ComposeField, View};
 use luna_email::cli::ComposeRequest;
@@ -26,16 +28,18 @@ const NARROW: Size = Size {
 };
 
 fn main() -> Result<(), Box<dyn Error>> {
-    set_locale(Locale::new("pl"));
+    let mut i18n = luna_email::i18n::new("pl");
+    i18n.reload_catalogs();
+    let i18n = Rc::new(RefCell::new(i18n));
 
     let text = TextEngine::system();
     let dark = Theme::dark();
 
-    let mut inbox = demo();
+    let mut inbox = demo(&i18n);
     inbox.selected = 0;
     save(&mut inbox, WIDE, &dark, &text, "email-inbox.png")?;
 
-    let mut compose = demo();
+    let mut compose = demo(&i18n);
     compose.compose_new();
     compose
         .compose
@@ -55,7 +59,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     compose.compose.focus();
     save(&mut compose, WIDE, &dark, &text, "email-compose.png")?;
 
-    let mut account = demo();
+    let mut account = demo(&i18n);
     account.open_account_settings();
     account.account_form.email.set_text("patryk@paganlinux.org");
     account.account_form.display.set_text("Patryk");
@@ -71,11 +75,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         .set_text("smtp.paganlinux.org");
     save(&mut account, WIDE, &dark, &text, "email-account.png")?;
 
-    let mut about = demo();
+    let mut about = demo(&i18n);
     about.view = View::About;
     save(&mut about, WIDE, &dark, &text, "email-about.png")?;
 
-    let mut accounts = demo();
+    let mut accounts = demo(&i18n);
     accounts
         .store
         .accounts
@@ -92,10 +96,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     save(&mut accounts, WIDE, &dark, &text, "email-accounts.png")?;
 
     // Ten sam formularz, który otwiera Ustawienia → „Wyślij raport” (mailto:).
-    let mut report = demo();
+    let mut report = demo(&i18n);
     report.apply_compose_request(ComposeRequest {
         to: vec!["luna@mijsys.pl".to_owned()],
         cc: Vec::new(),
+        bcc: Vec::new(),
         subject: "[luna-report] Luna 0.1.0 (system+session)".to_owned(),
         body: "Opis problemu:\nPanel znika po odłączeniu monitora.\n\nRaport został zapisany obok i dołączony jako załącznik.\n\nSekcje: system, session".to_owned(),
         attachments: Vec::new(),
@@ -108,7 +113,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     });
     save(&mut report, WIDE, &dark, &text, "email-report.png")?;
 
-    let mut narrow = demo();
+    let mut narrow = demo(&i18n);
     narrow.sidebar_visible = false;
     narrow.selected = 1;
     save(&mut narrow, NARROW, &dark, &text, "email-narrow.png")?;
@@ -116,8 +121,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn demo() -> App {
-    let mut app = App::demo();
+fn demo(i18n: &Rc<RefCell<LunaI18n>>) -> App {
+    let mut app = App::demo_with_i18n(Rc::clone(i18n));
     app.load_demo();
     app
 }
@@ -126,7 +131,7 @@ fn save(
     app: &mut App,
     size: Size,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     name: &str,
 ) -> Result<(), Box<dyn Error>> {
     let mut scene = Scene::new();
