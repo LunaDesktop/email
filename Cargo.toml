@@ -11,11 +11,11 @@ description = "Mail — klasyczny klient poczty (IMAP/SMTP) dla środowiska Luna
 resolver = "2"
 
 [dependencies]
-libluna-core = { path = "../../libluna/crates/libluna-core", version = "0.5.0" }
-libluna-i18n = { package = "luna-i18n", path = "../../luna-i18n", version = "0.5.0" }
-libluna-render = { path = "../../libluna/crates/libluna-render", version = "0.5.0" }
-libluna-platform = { path = "../../libluna/crates/libluna-platform", version = "0.5.0" }
-libluna-widgets = { path = "../../libluna/crates/libluna-widgets", version = "0.5.0" }
+libluna-core = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-core", version = "0.5.0" }
+libluna-i18n = { git = "https://github.com/LunaDesktop/luna-i18n.git", package = "luna-i18n", version = "0.5.0" }
+libluna-render = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-render", version = "0.5.0" }
+libluna-platform = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-platform", version = "0.5.0" }
+libluna-widgets = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-widgets", version = "0.5.0" }
 
 # Backend poczty (Pimalaya). `imap` daje odbiór i foldery, `smtp` wysyłkę.
 email-lib = { version = "0.27", features = ["imap", "smtp"] }
