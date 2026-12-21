@@ -2,7 +2,7 @@
 //!
 //! Wysyłamy je bezpośrednio przez `org.freedesktop.Notifications` (serwerem
 //! w Lunie jest `luna-shell`), a nie przez `notify-send`. Hint
-//! `desktop-entry` sprawia, że kliknięcie toasta aktywuje Luna Mail.
+//! `desktop-entry` sprawia, że kliknięcie toasta aktywuje Mail.
 //!
 //! Wysyłka idzie w osobnym wątku: magistrala może chwilowo nie odpowiadać,
 //! a pętla rysowania nie może się przez to zatrzymać.
@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use libluna_i18n::LunaI18n;
 use zbus::zvariant::Value;
 
-const APP_NAME: &str = "Luna Mail";
+const APP_NAME: &str = "Mail";
 const DESKTOP_ENTRY: &str = "eu.luna.Email.desktop";
 const ICON: &str = "internet-mail";
 /// Toasty nie są miejscem na cały temat wiadomości.
@@ -40,9 +40,9 @@ pub fn new_mail(count: usize, latest: Option<(&str, &str)>, i18n: &LunaI18n) {
                 format!("{sender}: {subject}")
             }
         }
-        None => i18n.tr("Open Luna Mail to read it").to_owned(),
+        None => i18n.tr("Open Mail to read it").to_owned(),
     };
-    let open_label = i18n.tr("Open Luna Mail").to_owned();
+    let open_label = i18n.tr("Open Mail").to_owned();
     send(summary, body, open_label, 8000, false);
 }
 

@@ -1,21 +1,21 @@
 [package]
 name = "luna-email"
-version = "0.1.0"
+version = "0.5.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 rust-version = "1.80"
 authors = ["Patryk Szkudlarek / libLuna contributors"]
-description = "Luna Mail — klasyczny klient poczty (IMAP/SMTP) dla środowiska Luna."
+description = "Mail — klasyczny klient poczty (IMAP/SMTP) dla środowiska Luna."
 
 [workspace]
 resolver = "2"
 
 [dependencies]
-libluna-core = { path = "../../libluna/crates/libluna-core", version = "0.1.0" }
-libluna-i18n = { package = "luna-i18n", path = "../../luna-i18n", version = "0.0.9" }
-libluna-render = { path = "../../libluna/crates/libluna-render", version = "0.1.0" }
-libluna-platform = { path = "../../libluna/crates/libluna-platform", version = "0.1.0" }
-libluna-widgets = { path = "../../libluna/crates/libluna-widgets", version = "0.1.0" }
+libluna-core = { path = "../../libluna/crates/libluna-core", version = "0.5.0" }
+libluna-i18n = { package = "luna-i18n", path = "../../luna-i18n", version = "0.5.0" }
+libluna-render = { path = "../../libluna/crates/libluna-render", version = "0.5.0" }
+libluna-platform = { path = "../../libluna/crates/libluna-platform", version = "0.5.0" }
+libluna-widgets = { path = "../../libluna/crates/libluna-widgets", version = "0.5.0" }
 
 # Backend poczty (Pimalaya). `imap` daje odbiór i foldery, `smtp` wysyłkę.
 email-lib = { version = "0.27", features = ["imap", "smtp"] }
@@ -27,6 +27,8 @@ secret-lib = { version = "1", default-features = false, features = ["command"] }
 mail-builder = "0.3"
 # Pobieranie zdalnych obrazów z maili (po zgodzie użytkownika).
 ureq = "3"
+# Wybór CryptoProvider dla rustls (email-lib i ureq włączają różne providery).
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
 # Dekodowanie obrazów JPEG.
 jpeg-decoder = { version = "0.3", default-features = false }
 # Lokalny czas wiadomości (`localtime_r`).

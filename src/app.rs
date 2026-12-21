@@ -25,11 +25,13 @@ use libluna_widgets::{
 use crate::account::{Account, AccountStore, Encryption, Preset};
 use crate::backend::{Command, MailWorker, Reply};
 use crate::cli::ComposeRequest;
+use crate::demo_data::DemoData;
 use crate::model::{
     forward_body, forward_subject, initials, now_secs, reply_body, reply_subject, validate_draft,
     AttachmentInfo, Draft, FolderInfo, FolderKind, MessageBody, MessageSummary,
 };
 use crate::notify;
+use crate::prefs::{MailPrefs, MAX_POLL_SECONDS, MIN_POLL_SECONDS};
 
 /// Jak długo widać potwierdzenie akcji w stopce.
 pub const TOAST_FOR: Duration = Duration::from_secs(3);
@@ -52,7 +54,120 @@ pub enum View {
     Mail,
     Compose,
     Account,
+    Prefs,
     About,
+}
+
+/// Pole formularza ustawień aplikacji.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrefsField {
+    Signature,
+    SentFolder,
+    ArchiveFolder,
+    PollSeconds,
+}
+
+impl PrefsField {
+    pub const ALL: [PrefsField; 4] = [
+        PrefsField::Signature,
+        PrefsField::SentFolder,
+        PrefsField::ArchiveFolder,
+        PrefsField::PollSeconds,
+    ];
+
+    pub fn next(self) -> Self {
+        let index = Self::ALL
+            .iter()
+            .position(|field| *field == self)
+            .unwrap_or(0);
+        Self::ALL[(index + 1) % Self::ALL.len()]
+    }
+
+    pub fn previous(self) -> Self {
+        let index = Self::ALL
+            .iter()
+            .position(|field| *field == self)
+            .unwrap_or(0);
+        Self::ALL[(index + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+}
+
+/// Formularz „Ustawienia aplikacji” (podpis, powiadomienia, foldery, interwał).
+pub struct PrefsForm {
+    pub signature: Entry,
+    pub sent_folder: Entry,
+    pub archive_folder: Entry,
+    pub poll_seconds: Entry,
+    pub notifications: bool,
+    pub load_remote_images: bool,
+    pub field: PrefsField,
+    pub message: Option<String>,
+}
+
+impl Default for PrefsForm {
+    fn default() -> Self {
+        Self::with_i18n(&crate::i18n::new("en"))
+    }
+}
+
+impl PrefsForm {
+    pub fn with_i18n(i18n: &LunaI18n) -> Self {
+        Self {
+            signature: Entry::new(i18n.tr("Your signature").to_owned()),
+            sent_folder: Entry::new(i18n.tr("Auto (detected)").to_owned()),
+            archive_folder: Entry::new(i18n.tr("Auto (detected)").to_owned()),
+            poll_seconds: Entry::new("60".to_owned()),
+            notifications: true,
+            load_remote_images: false,
+            field: PrefsField::Signature,
+            message: None,
+        }
+    }
+
+    pub fn load(&mut self, prefs: &MailPrefs) {
+        self.signature.set_text(prefs.signature.clone());
+        self.sent_folder.set_text(prefs.sent_folder.clone());
+        self.archive_folder.set_text(prefs.archive_folder.clone());
+        self.poll_seconds.set_text(prefs.poll_seconds.to_string());
+        self.notifications = prefs.notifications;
+        self.load_remote_images = prefs.load_remote_images;
+        self.field = PrefsField::Signature;
+        self.message = None;
+        self.focus();
+    }
+
+    pub fn focus(&mut self) {
+        self.signature
+            .set_focused(self.field == PrefsField::Signature);
+        self.sent_folder
+            .set_focused(self.field == PrefsField::SentFolder);
+        self.archive_folder
+            .set_focused(self.field == PrefsField::ArchiveFolder);
+        self.poll_seconds
+            .set_focused(self.field == PrefsField::PollSeconds);
+    }
+
+    pub fn to_prefs(&self) -> Result<MailPrefs, &'static str> {
+        let poll_text = self.poll_seconds.text().trim();
+        let poll_seconds = if poll_text.is_empty() {
+            crate::prefs::DEFAULT_POLL_SECONDS
+        } else {
+            poll_text
+                .parse::<u64>()
+                .map_err(|_| "Interval must be between 15 and 3600 seconds")?
+        };
+        if !(MIN_POLL_SECONDS..=MAX_POLL_SECONDS).contains(&poll_seconds) {
+            return Err("Interval must be between 15 and 3600 seconds");
+        }
+        Ok(MailPrefs {
+            signature: self.signature.text().trim_end().to_owned(),
+            notifications: self.notifications,
+            load_remote_images: self.load_remote_images,
+            sent_folder: self.sent_folder.text().trim().to_owned(),
+            archive_folder: self.archive_folder.text().trim().to_owned(),
+            poll_seconds,
+        })
+    }
 }
 
 /// Pole formularza konta.
@@ -397,6 +512,11 @@ pub enum Hit {
     ComposeCancel,
     ComposeAttach,
     AccountField(AccountField),
+    PrefsField(PrefsField),
+    PrefsToggleNotifications,
+    PrefsToggleImages,
+    PrefsSave,
+    PrefsCancel,
     AccountMenu,
     AccountRemove,
     AccountSave,
@@ -408,6 +528,8 @@ pub enum Hit {
     RetryConnect,
     Reply,
     Forward,
+    ToggleStar,
+    DeleteMessage,
     LoadImages,
     Configure,
 }
@@ -601,6 +723,11 @@ pub struct App {
     pub search_active: bool,
     pub compose: ComposeState,
     pub account_form: AccountForm,
+    /// Preferencje aplikacji (plik `email-prefs.conf`).
+    pub prefs: MailPrefs,
+    pub prefs_form: PrefsForm,
+    /// Dane trybu demo (wbudowane + nadpisania dystrybucji z plików).
+    pub demo_data: DemoData,
     /// Modalny wybór plików dla przycisku „Attach”.
     pub attach_picker: Option<AttachPicker>,
 
@@ -640,7 +767,13 @@ impl App {
 
     /// Start z instancją i18n przekazaną przez aplikację.
     pub fn launch_with_i18n(i18n: Rc<RefCell<LunaI18n>>, request: Option<ComposeRequest>) -> Self {
-        Self::with_i18n(AccountStore::load(), request, i18n)
+        let store = AccountStore::load();
+        let demo_data = if store.accounts.is_empty() {
+            DemoData::load()
+        } else {
+            DemoData::default()
+        };
+        Self::with_i18n_prefs(store, request, i18n, MailPrefs::load(), demo_data)
     }
 
     /// Aplikacja bez czytania konfiguracji — podglądy i testy.
@@ -650,7 +783,13 @@ impl App {
 
     /// Aplikacja testowa z własną instancją i18n.
     pub fn demo_with_i18n(i18n: Rc<RefCell<LunaI18n>>) -> Self {
-        Self::with_i18n(AccountStore::default(), None, i18n)
+        Self::with_i18n_prefs(
+            AccountStore::default(),
+            None,
+            i18n,
+            MailPrefs::default(),
+            DemoData::builtin(),
+        )
     }
 
     /// Aplikacja z gotowym stanem i własną instancją i18n.
@@ -659,10 +798,27 @@ impl App {
         request: Option<ComposeRequest>,
         i18n: Rc<RefCell<LunaI18n>>,
     ) -> Self {
+        Self::with_i18n_prefs(
+            store,
+            request,
+            i18n,
+            MailPrefs::default(),
+            DemoData::builtin(),
+        )
+    }
+
+    fn with_i18n_prefs(
+        store: AccountStore,
+        request: Option<ComposeRequest>,
+        i18n: Rc<RefCell<LunaI18n>>,
+        prefs: MailPrefs,
+        demo_data: DemoData,
+    ) -> Self {
         let demo = store.accounts.is_empty();
         let search_placeholder = i18n.borrow().tr("Search messages").to_owned();
         let compose = ComposeState::new(&i18n.borrow());
         let account_form = AccountForm::with_i18n(Rc::clone(&i18n));
+        let prefs_form = PrefsForm::with_i18n(&i18n.borrow());
         let menu = build_menu(&i18n.borrow());
         let mut app = Self {
             i18n,
@@ -709,6 +865,9 @@ impl App {
             search_active: false,
             compose,
             account_form,
+            prefs,
+            prefs_form,
+            demo_data,
             attach_picker: None,
             toast: None,
             hits: Vec::new(),
@@ -775,6 +934,16 @@ impl App {
 
     /// Nazwa folderu „Wysłane” (do zapisu kopii po wysyłce).
     pub fn sent_folder(&self) -> Option<String> {
+        let custom = self.prefs.sent_folder.trim();
+        if !custom.is_empty() {
+            if let Some(folder) = self
+                .folders
+                .iter()
+                .find(|folder| folder.name.eq_ignore_ascii_case(custom))
+            {
+                return Some(folder.name.clone());
+            }
+        }
         self.folders
             .iter()
             .find(|folder| folder.kind == FolderKind::Sent)
@@ -791,6 +960,16 @@ impl App {
 
     /// Nazwa folderu „Archiwum” (do gestów / menu kontekstowego).
     pub fn archive_folder(&self) -> Option<String> {
+        let custom = self.prefs.archive_folder.trim();
+        if !custom.is_empty() {
+            if let Some(folder) = self
+                .folders
+                .iter()
+                .find(|folder| folder.name.eq_ignore_ascii_case(custom))
+            {
+                return Some(folder.name.clone());
+            }
+        }
         self.folders
             .iter()
             .find(|folder| folder.kind == FolderKind::Archive)
@@ -921,14 +1100,15 @@ impl App {
         }
         let due = self
             .last_poll
-            .map_or(true, |at| at.elapsed() >= POLL_INTERVAL);
+            .map_or(true, |at| at.elapsed() >= self.prefs.poll_interval());
         if due {
             self.request_poll();
         }
+        let interval = self.prefs.poll_interval();
         Some(
             self.last_poll
-                .map(|at| POLL_INTERVAL.saturating_sub(at.elapsed()))
-                .unwrap_or(POLL_INTERVAL),
+                .map(|at| interval.saturating_sub(at.elapsed()))
+                .unwrap_or(interval),
         )
     }
 
@@ -1084,6 +1264,28 @@ impl App {
         }
     }
 
+    /// Gdy użytkownik włączył automatyczne obrazy, pobierz je dla otwartej wiadomości.
+    fn auto_load_images(&mut self) {
+        if !self.prefs.load_remote_images {
+            return;
+        }
+        let Some(id) = self.selected_message_id() else {
+            return;
+        };
+        let key = format!("{}/{}", self.folder_name(), id);
+        if self.images_allowed.contains(&key) {
+            return;
+        }
+        let has_remote = self
+            .open_body
+            .as_ref()
+            .and_then(|body| body.document.as_ref())
+            .is_some_and(|document| !document.remote_images().is_empty());
+        if has_remote {
+            self.load_current_images();
+        }
+    }
+
     pub fn apply_reply(&mut self, reply: Reply) {
         match reply {
             Reply::Folders(folders) => {
@@ -1144,12 +1346,14 @@ impl App {
                     return;
                 }
                 if let Some(newest) = new_messages.iter().max_by_key(|message| message.date) {
-                    let i18n = self.i18n.borrow();
-                    notify::new_mail(
-                        new_messages.len(),
-                        Some((newest.sender(), newest.subject.as_str())),
-                        &i18n,
-                    );
+                    if self.prefs.notifications {
+                        let i18n = self.i18n.borrow();
+                        notify::new_mail(
+                            new_messages.len(),
+                            Some((newest.sender(), newest.subject.as_str())),
+                            &i18n,
+                        );
+                    }
                 }
                 let text = if new_messages.len() == 1 {
                     self.tr("New message")
@@ -1159,7 +1363,9 @@ impl App {
                         &[("n", &new_messages.len().to_string())],
                     )
                 };
-                self.notify(text);
+                if self.prefs.notifications {
+                    self.notify(text);
+                }
                 // Gdy patrzymy na skrzynkę, dopisujemy nowe wiadomości bez
                 // resetowania zaznaczenia i podglądu.
                 if folder == self.folder_name() {
@@ -1203,6 +1409,7 @@ impl App {
                     self.body_scroll = 0.0;
                 }
                 self.cache.insert(key, body);
+                self.auto_load_images();
             }
             Reply::Flags {
                 folder,
@@ -1369,6 +1576,7 @@ impl App {
                 });
             }
         }
+        self.auto_load_images();
         // Prezentacja jest równoznaczna z przeczytaniem.
         self.mark_seen(true, false);
     }
@@ -1683,9 +1891,27 @@ impl App {
         if self.view != View::Compose {
             let compose = ComposeState::new(&self.i18n.borrow());
             self.compose = compose;
+            let signature = self.prefs.signature.trim_end().to_owned();
+            if !signature.is_empty() {
+                self.compose.body.set_text(format!("\n\n{signature}"));
+                self.compose.body.set_selection(0, 0);
+            }
         }
         self.view = View::Compose;
         self.compose.focus();
+    }
+
+    /// Podpis dopisywany do treści (nowa wiadomość / odpowiedź / przekazanie).
+    fn with_signature(&self, body: &str) -> String {
+        let signature = self.prefs.signature.trim_end();
+        if signature.is_empty() {
+            return body.to_owned();
+        }
+        if body.trim().is_empty() {
+            format!("\n\n{signature}")
+        } else {
+            format!("{signature}\n{body}")
+        }
     }
 
     /// Odpowiedź na zaznaczoną wiadomość.
@@ -1703,7 +1929,7 @@ impl App {
         compose.to.set_text(message.from_addr.clone());
         compose.subject.set_text(reply_subject(&message.subject));
         let reply = reply_body(message.sender(), message.date, &body, &self.i18n.borrow());
-        compose.body.set_text(reply);
+        compose.body.set_text(self.with_signature(&reply));
         compose.in_reply_to = if message.message_id.is_empty() {
             None
         } else {
@@ -1735,7 +1961,7 @@ impl App {
             &body,
             &self.i18n.borrow(),
         );
-        compose.body.set_text(forwarded);
+        compose.body.set_text(self.with_signature(&forwarded));
         // Przekazanie zaczyna nowy wątek — bez `In-Reply-To`.
         compose.in_reply_to = None;
         compose.field = ComposeField::To;
@@ -1753,7 +1979,7 @@ impl App {
     /// Czy bieżący widok przyjmuje tekst z klawiatury (dla wklejania PRIMARY).
     pub fn wants_text_input(&self) -> bool {
         match self.view {
-            View::Compose | View::Account => true,
+            View::Compose | View::Account | View::Prefs => true,
             View::Mail => self.search.is_focused(),
             View::About => false,
         }
@@ -1916,6 +2142,40 @@ impl App {
         self.account_menu_open = false;
     }
 
+    /// Otwiera ustawienia aplikacji (`View::Prefs`).
+    pub fn open_prefs(&mut self) {
+        self.prefs_form.load(&self.prefs);
+        self.view = View::Prefs;
+        self.account_menu_open = false;
+        self.menu_button.set_open(false);
+    }
+
+    /// Anuluje edycję ustawień aplikacji.
+    pub fn cancel_prefs(&mut self) {
+        self.prefs_form.message = None;
+        self.view = View::Mail;
+    }
+
+    /// Zapisuje ustawienia aplikacji i wraca do poczty.
+    pub fn save_prefs(&mut self) {
+        let prefs = match self.prefs_form.to_prefs() {
+            Ok(prefs) => prefs,
+            Err(key) => {
+                self.prefs_form.message = Some(self.tr(key));
+                return;
+            }
+        };
+        if let Err(error) = prefs.save() {
+            self.prefs_form.message = Some(format!("{}: {error}", self.tr("Could not save")));
+            return;
+        }
+        self.prefs = prefs;
+        self.prefs_form.message = None;
+        self.view = View::Mail;
+        self.auto_load_images();
+        self.notify(self.tr("Settings saved"));
+    }
+
     /// Wprowadza tekst do aktywnego pola.
     pub fn insert_text(&mut self, text: &str) {
         match self.view {
@@ -1927,6 +2187,7 @@ impl App {
                 ComposeField::Body => self.compose.body.insert_str(text),
             },
             View::Account => self.account_insert(text),
+            View::Prefs => self.prefs_insert(text),
             View::Mail | View::About => {
                 if self.search.is_focused() {
                     self.search.insert_str(text);
@@ -1952,6 +2213,7 @@ impl App {
                 ComposeField::Body => self.compose.body.backspace(),
             },
             View::Account => self.account_backspace(),
+            View::Prefs => self.prefs_backspace(),
             View::Mail | View::About => {
                 if self.search.is_focused() {
                     self.search.backspace();
@@ -1974,6 +2236,7 @@ impl App {
                 // Wygodny skrót: Delete w polu działa jak Backspace na końcu.
                 self.account_backspace();
             }
+            View::Prefs => self.prefs_backspace(),
             View::Mail | View::About => {
                 if self.search.is_focused() {
                     self.search.delete_forward();
@@ -1999,6 +2262,17 @@ impl App {
                 return;
             };
             self.account_cursor(op, shift);
+            return;
+        }
+        if self.view == View::Prefs {
+            let op = if dx < 0 {
+                CursorOp::Left
+            } else if dx > 0 {
+                CursorOp::Right
+            } else {
+                return;
+            };
+            self.prefs_cursor(op, shift);
             return;
         }
         if self.view != View::Compose && !self.search.is_focused() {
@@ -2074,12 +2348,20 @@ impl App {
             self.account_cursor(CursorOp::Home, shift);
             return;
         }
+        if self.view == View::Prefs {
+            self.prefs_cursor(CursorOp::Home, shift);
+            return;
+        }
         self.cursor_op(self.current_cursor(), CursorOp::Home, shift);
     }
 
     pub fn cursor_end(&mut self, shift: bool) {
         if self.view == View::Account {
             self.account_cursor(CursorOp::End, shift);
+            return;
+        }
+        if self.view == View::Prefs {
+            self.prefs_cursor(CursorOp::End, shift);
             return;
         }
         self.cursor_op(self.current_cursor(), CursorOp::End, shift);
@@ -2147,6 +2429,7 @@ impl App {
                 ComposeField::Body => self.compose.body.select_all(),
             },
             View::Account => self.account_select_all(),
+            View::Prefs => self.prefs_select_all(),
             View::Mail | View::About => self.search.select_all(),
         }
     }
@@ -2162,6 +2445,7 @@ impl App {
                 ComposeField::Body => self.compose.body.copy(),
             },
             View::Account => self.account_copy(),
+            View::Prefs => self.prefs_copy(),
             View::Mail | View::About => self.search.copy(),
         }
     }
@@ -2177,6 +2461,7 @@ impl App {
                 ComposeField::Body => self.compose.body.cut(),
             },
             View::Account => self.account_cut(),
+            View::Prefs => self.prefs_cut(),
             View::Mail | View::About => self.search.cut().inspect(|_| self.recompute()),
         }
     }
@@ -2196,6 +2481,10 @@ impl App {
             }
             View::Account => {
                 self.account_paste(text);
+                true
+            }
+            View::Prefs => {
+                self.prefs_paste(text);
                 true
             }
             View::Mail | View::About => {
@@ -2221,6 +2510,10 @@ impl App {
                 self.account_form.field = self.account_form.field.next();
                 self.account_form.focus();
             }
+            View::Prefs => {
+                self.prefs_form.field = self.prefs_form.field.next();
+                self.prefs_form.focus();
+            }
             _ => {}
         }
     }
@@ -2234,6 +2527,10 @@ impl App {
             View::Account => {
                 self.account_form.field = self.account_form.field.previous();
                 self.account_form.focus();
+            }
+            View::Prefs => {
+                self.prefs_form.field = self.prefs_form.field.previous();
+                self.prefs_form.focus();
             }
             _ => {}
         }
@@ -2265,6 +2562,71 @@ impl App {
     }
 
     // ——— formularz konta: skróty ———
+
+    fn prefs_insert(&mut self, text: &str) {
+        match self.prefs_form.field {
+            PrefsField::Signature => self.prefs_form.signature.insert_str(text),
+            PrefsField::SentFolder => self.prefs_form.sent_folder.insert_str(text),
+            PrefsField::ArchiveFolder => self.prefs_form.archive_folder.insert_str(text),
+            PrefsField::PollSeconds => self.prefs_form.poll_seconds.insert_str(text),
+        }
+    }
+
+    fn prefs_backspace(&mut self) {
+        match self.prefs_form.field {
+            PrefsField::Signature => self.prefs_form.signature.backspace(),
+            PrefsField::SentFolder => self.prefs_form.sent_folder.backspace(),
+            PrefsField::ArchiveFolder => self.prefs_form.archive_folder.backspace(),
+            PrefsField::PollSeconds => self.prefs_form.poll_seconds.backspace(),
+        }
+    }
+
+    fn prefs_cursor(&mut self, op: CursorOp, shift: bool) {
+        match self.prefs_form.field {
+            PrefsField::Signature => cursor_entry(&mut self.prefs_form.signature, op, shift),
+            PrefsField::SentFolder => cursor_entry(&mut self.prefs_form.sent_folder, op, shift),
+            PrefsField::ArchiveFolder => {
+                cursor_entry(&mut self.prefs_form.archive_folder, op, shift)
+            }
+            PrefsField::PollSeconds => cursor_entry(&mut self.prefs_form.poll_seconds, op, shift),
+        }
+    }
+
+    fn prefs_select_all(&mut self) {
+        match self.prefs_form.field {
+            PrefsField::Signature => self.prefs_form.signature.select_all(),
+            PrefsField::SentFolder => self.prefs_form.sent_folder.select_all(),
+            PrefsField::ArchiveFolder => self.prefs_form.archive_folder.select_all(),
+            PrefsField::PollSeconds => self.prefs_form.poll_seconds.select_all(),
+        }
+    }
+
+    fn prefs_copy(&mut self) -> Option<String> {
+        match self.prefs_form.field {
+            PrefsField::Signature => self.prefs_form.signature.copy(),
+            PrefsField::SentFolder => self.prefs_form.sent_folder.copy(),
+            PrefsField::ArchiveFolder => self.prefs_form.archive_folder.copy(),
+            PrefsField::PollSeconds => self.prefs_form.poll_seconds.copy(),
+        }
+    }
+
+    fn prefs_cut(&mut self) -> Option<String> {
+        match self.prefs_form.field {
+            PrefsField::Signature => self.prefs_form.signature.cut(),
+            PrefsField::SentFolder => self.prefs_form.sent_folder.cut(),
+            PrefsField::ArchiveFolder => self.prefs_form.archive_folder.cut(),
+            PrefsField::PollSeconds => self.prefs_form.poll_seconds.cut(),
+        }
+    }
+
+    fn prefs_paste(&mut self, text: &str) {
+        match self.prefs_form.field {
+            PrefsField::Signature => self.prefs_form.signature.paste(text),
+            PrefsField::SentFolder => self.prefs_form.sent_folder.paste(text),
+            PrefsField::ArchiveFolder => self.prefs_form.archive_folder.paste(text),
+            PrefsField::PollSeconds => self.prefs_form.poll_seconds.paste(text),
+        }
+    }
 
     fn account_insert(&mut self, text: &str) {
         match self.account_form.field {
@@ -2394,20 +2756,21 @@ impl App {
 
     fn load_demo_messages(&mut self) {
         let now = now_secs();
+        let data = &self.demo_data;
         let mut items: Vec<MessageSummary> = match self.folder_kind() {
-            FolderKind::Sent => demo_sent(now),
+            FolderKind::Sent => demo_sent(now, data),
             FolderKind::Drafts => demo_drafts(now),
-            FolderKind::Trash => demo_trash(now),
-            FolderKind::Archive => demo_archive(now),
-            FolderKind::Custom => demo_starred(now),
-            FolderKind::Inbox => demo_inbox(now),
+            FolderKind::Trash => demo_trash(now, data),
+            FolderKind::Archive => demo_archive(now, data),
+            FolderKind::Custom => demo_starred(now, data),
+            FolderKind::Inbox => demo_inbox(now, data),
         };
         items.sort_by(|a, b| b.date.cmp(&a.date));
         self.messages = items;
         // Treści demo trzymamy w cache, więc podgląd działa natychmiast.
         for message in self.messages.clone() {
             let key = format!("{}/{}", self.folder_name(), message.id);
-            if let Some(body) = demo_body(&message.id, now) {
+            if let Some(body) = demo_body(&message.id, now, data) {
                 self.cache.insert(key, body);
             }
         }
@@ -2580,7 +2943,8 @@ fn build_menu(i18n: &LunaI18n) -> Menu {
         MenuEntry::action(i18n.tr("Switch account").to_owned()),
         MenuEntry::action(i18n.tr("Add account…").to_owned()),
         MenuEntry::action(i18n.tr("Account settings").to_owned()),
-        MenuEntry::action(i18n.tr("About Luna Mail").to_owned()),
+        MenuEntry::action(i18n.tr("Application settings").to_owned()),
+        MenuEntry::action(i18n.tr("About Mail").to_owned()),
         MenuEntry::action(i18n.tr("Quit").to_owned()).shortcut("Ctrl+Q"),
     ])
 }
@@ -2588,7 +2952,7 @@ fn build_menu(i18n: &LunaI18n) -> Menu {
 /// Pętla aplikacji.
 pub fn run(request: Option<ComposeRequest>) -> Result<(), Box<dyn Error>> {
     let i18n = Rc::new(RefCell::new(crate::i18n::from_config()));
-    let title = i18n.borrow().tr("Luna Mail").to_owned();
+    let title = i18n.borrow().tr("Mail").to_owned();
     let poll_i18n = Rc::clone(&i18n);
 
     let mut app = App::launch_with_i18n(i18n, request);
@@ -2614,7 +2978,8 @@ pub fn run(request: Option<ComposeRequest>) -> Result<(), Box<dyn Error>> {
         let title = match app.view {
             View::Compose => app.tr("New message"),
             View::Account => app.tr("Account settings"),
-            View::About => app.tr("About Luna Mail"),
+            View::Prefs => app.tr("Application settings"),
+            View::About => app.tr("About Mail"),
             View::Mail => {
                 let unread = app.messages.iter().filter(|item| !item.seen).count();
                 crate::model::window_title(&app.folder_name(), unread)
@@ -2707,9 +3072,7 @@ pub fn save_attachment(attachment: &AttachmentInfo) -> Result<std::path::PathBuf
 
 fn demo_message(
     id: &str,
-    from_name: &str,
-    from_addr: &str,
-    subject: &str,
+    data: &DemoData,
     date: i64,
     seen: bool,
     flagged: bool,
@@ -2718,11 +3081,11 @@ fn demo_message(
     MessageSummary {
         id: id.to_owned(),
         message_id: format!("<{id}@demo.luna>"),
-        from_name: from_name.to_owned(),
-        from_addr: from_addr.to_owned(),
+        from_name: data.field(id, "from_name"),
+        from_addr: data.field(id, "from_addr"),
         to_name: String::new(),
-        to_addr: "ty@example.org".to_owned(),
-        subject: subject.to_owned(),
+        to_addr: data.me("addr"),
+        subject: data.field(id, "subject"),
         date,
         seen,
         flagged,
@@ -2732,109 +3095,28 @@ fn demo_message(
     }
 }
 
-fn demo_inbox(now: i64) -> Vec<MessageSummary> {
+fn demo_inbox(now: i64, data: &DemoData) -> Vec<MessageSummary> {
     vec![
-        demo_message(
-            "demo-1",
-            "Zespół PaganOS",
-            "zespol@paganlinux.org",
-            "Wydanie 7.3.4 — co nowego w Lunie",
-            now - 12 * 60,
-            false,
-            true,
-            false,
-        ),
-        demo_message(
-            "demo-2",
-            "Marta Kowalska",
-            "marta@example.org",
-            "Projekt graficzny na piątek",
-            now - 3 * 3_600,
-            false,
-            false,
-            true,
-        ),
-        demo_message(
-            "demo-3",
-            "GitHub",
-            "noreply@github.com",
-            "[luna] Pull request #128: klient poczty",
-            now - 6 * 3_600,
-            false,
-            false,
-            false,
-        ),
-        demo_message(
-            "demo-4",
-            "Poczta Polska",
-            "powiadomienia@poczta-polska.pl",
-            "Twoja przesyłka jest w drodze",
-            now - 22 * 3_600,
-            true,
-            false,
-            false,
-        ),
-        demo_message(
-            "demo-5",
-            "Tomasz Nowak",
-            "tomasz@example.org",
-            "Re: Spotkanie zespołu — zmiana godziny",
-            now - 2 * 86_400,
-            true,
-            false,
-            false,
-        ),
-        demo_message(
-            "demo-6",
-            "Newsletter Rust",
-            "hello@rust-lang.org",
-            "Rust 1.86: async closures i nowości w cargo",
-            now - 4 * 86_400,
-            true,
-            true,
-            false,
-        ),
-        demo_message(
-            "demo-7",
-            "Anna Wiśniewska",
-            "anna@example.org",
-            "Faktury za październik",
-            now - 9 * 86_400,
-            true,
-            false,
-            true,
-        ),
+        demo_message("demo-1", data, now - 12 * 60, false, true, false),
+        demo_message("demo-2", data, now - 3 * 3_600, false, false, true),
+        demo_message("demo-3", data, now - 6 * 3_600, false, false, false),
+        demo_message("demo-4", data, now - 22 * 3_600, true, false, false),
+        demo_message("demo-5", data, now - 2 * 86_400, true, false, false),
+        demo_message("demo-6", data, now - 4 * 86_400, true, true, false),
+        demo_message("demo-7", data, now - 9 * 86_400, true, false, true),
     ]
 }
 
-fn demo_starred(now: i64) -> Vec<MessageSummary> {
-    let mut items = demo_inbox(now);
+fn demo_starred(now: i64, data: &DemoData) -> Vec<MessageSummary> {
+    let mut items = demo_inbox(now, data);
     items.retain(|item| item.flagged);
     items
 }
 
-fn demo_sent(now: i64) -> Vec<MessageSummary> {
+fn demo_sent(now: i64, data: &DemoData) -> Vec<MessageSummary> {
     vec![
-        demo_message(
-            "sent-1",
-            "Ja",
-            "ty@example.org",
-            "Re: Projekt graficzny na piątek",
-            now - 2 * 3_600,
-            true,
-            false,
-            true,
-        ),
-        demo_message(
-            "sent-2",
-            "Ja",
-            "ty@example.org",
-            "Faktury — potwierdzenie",
-            now - 8 * 86_400,
-            true,
-            false,
-            false,
-        ),
+        demo_message("sent-1", data, now - 2 * 3_600, true, false, true),
+        demo_message("sent-2", data, now - 8 * 86_400, true, false, false),
     ]
 }
 
@@ -2842,12 +3124,10 @@ fn demo_drafts(_now: i64) -> Vec<MessageSummary> {
     Vec::new()
 }
 
-fn demo_trash(now: i64) -> Vec<MessageSummary> {
+fn demo_trash(now: i64, data: &DemoData) -> Vec<MessageSummary> {
     vec![demo_message(
         "trash-1",
-        "Stary nadawca",
-        "stary@example.org",
-        "Wiadomość w koszu",
+        data,
         now - 3 * 86_400,
         true,
         false,
@@ -2855,12 +3135,10 @@ fn demo_trash(now: i64) -> Vec<MessageSummary> {
     )]
 }
 
-fn demo_archive(now: i64) -> Vec<MessageSummary> {
+fn demo_archive(now: i64, data: &DemoData) -> Vec<MessageSummary> {
     vec![demo_message(
         "arch-1",
-        "Konferencja",
-        "info@example.org",
-        "Materiały z konferencji",
+        data,
         now - 40 * 86_400,
         true,
         false,
@@ -2868,22 +3146,12 @@ fn demo_archive(now: i64) -> Vec<MessageSummary> {
     )]
 }
 
-fn demo_body(id: &str, now: i64) -> Option<MessageBody> {
+fn demo_body(id: &str, now: i64, data: &DemoData) -> Option<MessageBody> {
     let mut document = None;
-    let text = match id {
-        "demo-1" => format!(
-            "Cześć!\n\nWłaśnie ukazało się wydanie PaganOS 7.3.4. Najważniejsze zmiany:\n\n\
-             - Luna Mail — nowy klient poczty z IMAP/SMTP i podglądem wiadomości\n\
-             - szybszy panel i poprawki w kompozytorze Selene\n\
-             - nowe skróty klawiaturowe w Ustawieniach\n\n\
-             Pełna lista zmian jest w dokumentacji. Miłego testowania!\n\n\
-             — Zespół PaganOS"
-        ),
-        "demo-2" => format!(
-            "Hej,\n\nw załączniku wrzucam najnowszą wersję projektu. Zmieniłam paletę \
-             na chłodniejszą i dodałam wariant ciemny.\n\nDaj znać, czy pasuje.\n\nMarta"
-        ),
-        "demo-3" => {
+    let text = if id == "demo-3" {
+        if let Some(custom) = data.get("demo-3.body") {
+            custom.to_owned()
+        } else {
             let parsed = crate::html::parse_html(
                 "<h3>Nowy pull request w repozytorium luna</h3>\
                  <p><b>#128</b> — klient poczty na bazie email-lib</p>\
@@ -2899,38 +3167,8 @@ fn demo_body(id: &str, now: i64) -> Option<MessageBody> {
             document = Some(parsed);
             text
         }
-        "demo-4" => format!(
-            "Dzień dobry,\n\ninformujemy, że Twoja przesyłka została przyjęta do doręczenia. \
-             Przewidywany termin dostawy: jutro do godziny 18:00.\n\n\
-             Numer przesyłki: PL1234567890."
-        ),
-        "demo-5" => format!(
-            "Cześć,\n\nprzesuwamy spotkanie z 14:00 na 15:30 — sala bez zmian.\n\n\
-             > Czy everyone pasuje?\n\nTomek"
-        ),
-        "demo-6" => format!(
-            "Rust 1.86 jest już dostępny!\n\n\
-             W tym wydaniu: stabilizacja async closures, szybsze kompilacje \
-             przyrostowe oraz nowe flagi w cargo.\n\nZespół Rust"
-        ),
-        "demo-7" => format!(
-            "Dzień dobry,\n\nw załączniku faktury za październik. Proszę o potwierdzenie \
-             otrzymania.\n\nPozdrawiam,\nAnna Wiśniewska"
-        ),
-        "trash-1" => {
-            "Ta wiadomość jest w koszu. Możesz ją przywrócić z menu PPM lub gestem w prawo."
-                .to_owned()
-        }
-        "sent-1" => format!(
-            "Cześć Marto,\n\nprojekt wygląda świetnie — wariant ciemny jest dużo lepszy. \
-             Wysyłam uwagi do ikon w załączniku.\n\nDzięki!"
-        ),
-        "sent-2" => format!("Dzień dobry,\n\npotwierdzam otrzymanie faktur. Wszystko się zgadza."),
-        "arch-1" => format!(
-            "Dziękujemy za udział w konferencji. W załączniku znajdziesz slajdy \
-             i nagrania z sesji."
-        ),
-        _ => return None,
+    } else {
+        data.get(&format!("{id}.body"))?.to_owned()
     };
     let attachments = if id == "demo-2" {
         vec![AttachmentInfo {
@@ -3041,10 +3279,10 @@ mod tests {
     #[test]
     fn search_filters_by_sender_subject_and_snippet() {
         let mut app = app_with_demo();
-        app.search.set_text("marta");
+        app.search.set_text("gamindese");
         app.recompute();
         assert_eq!(app.visible.len(), 1);
-        assert_eq!(app.messages[app.visible[0]].from_name, "Marta Kowalska");
+        assert_eq!(app.messages[app.visible[0]].from_name, "Gamindese");
         app.search.set_text("pull request");
         app.recompute();
         assert_eq!(app.visible.len(), 1);
@@ -3187,7 +3425,7 @@ mod tests {
 
         let second = MessageSummary {
             id: "2".to_owned(),
-            from_name: "Marta".to_owned(),
+            from_name: "Gamindese".to_owned(),
             subject: "Druga".to_owned(),
             date: first.date + 10,
             seen: false,
@@ -3322,6 +3560,93 @@ mod tests {
             .toast
             .as_ref()
             .is_some_and(|(text, _)| text.contains(&archived)));
+    }
+
+    #[test]
+    fn signature_is_added_to_new_reply_and_forward() {
+        let mut app = app_with_demo();
+        app.prefs.signature = "Pozdrawiam, Patryk".to_owned();
+        app.compose_new();
+        assert!(app.compose.body.text().contains("Pozdrawiam, Patryk"));
+        app.close_compose();
+        app.select(0);
+        app.compose_reply();
+        assert!(app.compose.body.text().contains("Pozdrawiam, Patryk"));
+        app.close_compose();
+        app.compose_forward();
+        assert!(app.compose.body.text().contains("Pozdrawiam, Patryk"));
+    }
+
+    #[test]
+    fn custom_folders_override_auto_detection() {
+        let mut app = app_with_demo();
+        let drafts = app.tr("Drafts");
+        let inbox = app.tr("Inbox");
+        app.prefs.sent_folder = drafts.clone();
+        app.prefs.archive_folder = inbox.clone();
+        assert_eq!(app.sent_folder().as_deref(), Some(drafts.as_str()));
+        assert_eq!(app.archive_folder().as_deref(), Some(inbox.as_str()));
+        // Nieznana nazwa wraca do automatycznego wykrywania.
+        app.prefs.archive_folder = "Nie ma takiego folderu".to_owned();
+        let archive = app.tr("Archive");
+        assert_eq!(app.archive_folder().as_deref(), Some(archive.as_str()));
+    }
+
+    #[test]
+    fn new_mail_toast_can_be_disabled_in_preferences() {
+        let mut app = app_with_demo();
+        let summary = app.messages[0].clone();
+        let folder = app.inbox_folder();
+        app.prefs.notifications = false;
+        app.inbox_baseline = Some(HashSet::new());
+        app.apply_reply(Reply::NewMail {
+            folder: folder.clone(),
+            items: vec![summary.clone()],
+        });
+        assert!(app.toast.is_none(), "powiadomienia wyłączone");
+        app.prefs.notifications = true;
+        app.inbox_baseline = Some(HashSet::new());
+        app.toast = None;
+        app.apply_reply(Reply::NewMail {
+            folder,
+            items: vec![summary],
+        });
+        assert!(app.toast.is_some(), "powiadomienia włączone");
+    }
+
+    #[test]
+    fn prefs_form_rejects_invalid_poll_interval() {
+        let mut form = PrefsForm::default();
+        form.poll_seconds.set_text("5");
+        assert_eq!(
+            form.to_prefs(),
+            Err("Interval must be between 15 and 3600 seconds")
+        );
+        form.poll_seconds.set_text("120");
+        assert_eq!(form.to_prefs().map(|p| p.poll_seconds), Ok(120));
+    }
+
+    #[test]
+    fn demo_data_layer_overrides_demo_mail_and_body() {
+        let mut app = app_with_demo();
+        assert_eq!(app.demo_data.field("demo-2", "from_name"), "Gamindese");
+        app.demo_data.overlay(
+            "demo-1.from_name = Zespół Testowy\ndemo-1.subject = Wiadomość testowa\ndemo-1.body = Treść z pliku\ndemo-3.body = Prosty tekst",
+        );
+        app.load_demo_messages();
+        let first = app
+            .messages
+            .iter()
+            .find(|item| item.id == "demo-1")
+            .unwrap();
+        assert_eq!(first.from_name, "Zespół Testowy");
+        assert_eq!(first.subject, "Wiadomość testowa");
+        let folder = app.folder_name();
+        let body = app.cache.get(&format!("{folder}/demo-1")).unwrap();
+        assert_eq!(body.text, "Treść z pliku");
+        let custom = app.cache.get(&format!("{folder}/demo-3")).unwrap();
+        assert_eq!(custom.text, "Prosty tekst");
+        assert!(custom.document.is_none());
     }
 
     #[test]

@@ -44,13 +44,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     compose
         .compose
         .to
-        .set_text("marta@example.org, zespol@paganlinux.org");
+        .set_text("gamindese@example.org, zespol@paganlinux.org");
     compose
         .compose
         .subject
         .set_text("Re: Projekt graficzny na piątek");
     compose.compose.body.set_text(
-        "Cześć Marto,\n\nprojekt wygląda świetnie — wariant ciemny jest dużo lepszy. \
+        "Cześć Gamindese,\n\nprojekt wygląda świetnie — wariant ciemny jest dużo lepszy. \
          Wysyłam uwagi do ikon w załączniku. Podoba mi się też nowy układ listy \
          wiadomości: jest czytelniejszy niż poprzedni, a kolumny nie uciekają za \
          krawędź okna nawet przy długich tematach.\n\nDzięki!",
@@ -78,6 +78,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut about = demo(&i18n);
     about.view = View::About;
     save(&mut about, WIDE, &dark, &text, "email-about.png")?;
+
+    let mut prefs = demo(&i18n);
+    prefs.prefs.signature = "Pozdrawiam, Patryk".to_owned();
+    prefs.prefs.sent_folder = "Wysłane".to_owned();
+    prefs.open_prefs();
+    save(&mut prefs, WIDE, &dark, &text, "email-prefs.png")?;
 
     let mut accounts = demo(&i18n);
     accounts

@@ -168,6 +168,7 @@ impl MailWorker {
         let thread = thread::Builder::new()
             .name("luna-email-net".to_owned())
             .spawn(move || {
+                crate::install_crypto_provider();
                 let wake = |slot: &Arc<Mutex<Option<WakeHandle>>>| {
                     if let Some(waker) = slot.lock().ok().and_then(|guard| guard.clone()) {
                         waker.wake();

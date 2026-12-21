@@ -8,28 +8,37 @@ use std::time::{Duration, Instant};
 
 use libluna_core::style::weight;
 use libluna_core::{
-    ButtonState, Event, IconTheme, Insets, KeyEvent, Point, PointerButton, Rect, Size, Theme,
-    WindowEvent,
+    ButtonState, Color, Event, IconTheme, Insets, KeyEvent, Point, PointerButton, Rect, Size,
+    Theme, WindowEvent,
 };
 use libluna_render::{Scene, TextLayout};
 use libluna_widgets::{
-    hover_fill, paint_icon, paint_icon_themed, wrap_text, Avatar, Button, ButtonVariant,
-    ControlsSide, HeaderBar, IconName, PaintCtx, WindowControl,
+    edge_scrollbar_viewport, glass, hover_fill, paint_frosted_panel, paint_icon, paint_icon_themed,
+    paint_inner_surface, paint_overlay_scrollbar, scrollbar_hover_at, sidebar_icon, wrap_text,
+    Avatar, Button, ButtonVariant, ControlsSide, HeaderBar, IconName, PaintCtx, Switch,
+    WindowControl,
 };
 
-use crate::app::{sender_initials, AccountField, App, ComposeField, Hit, View};
+use crate::app::{sender_initials, AccountField, App, ComposeField, Hit, PrefsField, View};
 use crate::model::{format_full_date, format_when, FolderKind};
 use crate::rich;
 
 /// Wysokość wiersza listy wiadomości (wspólna z przewijaniem i trafieniami).
-pub const MESSAGE_ROW_HEIGHT: f64 = 74.0;
-const FOLDER_ROW_HEIGHT: f64 = 34.0;
+pub const MESSAGE_ROW_HEIGHT: f64 = 78.0;
+const FOLDER_ROW_HEIGHT: f64 = 36.0;
 /// Wysokość wiersza w modalu wyboru załączników.
-const ATTACH_ROW: f64 = 26.0;
-const SIDEBAR_WIDTH: f64 = 220.0;
-const FOOTER_HEIGHT: f64 = 26.0;
-const BUTTON: f64 = 28.0;
-const PAD: f64 = 12.0;
+const ATTACH_ROW: f64 = 28.0;
+const SIDEBAR_WIDTH: f64 = 236.0;
+const FOOTER_HEIGHT: f64 = 28.0;
+const BUTTON: f64 = 32.0;
+/// Margines okna wokół kart (pasek boczny, lista, podgląd).
+const CONTENT_MARGIN: f64 = 10.0;
+/// Odstęp między kartami trójdzielnego widoku.
+const PANE_GAP: f64 = 10.0;
+/// Wysokość nagłówka karty listy wiadomości.
+const LIST_HEADER_H: f64 = 48.0;
+/// Szerokość przycisku „Nowa wiadomość” w szerokim oknie.
+const COMPOSE_BUTTON_W: f64 = 148.0;
 /// Próg gestu przesunięcia wiadomości (piksele gładzika).
 const SWIPE_THRESHOLD: f64 = 96.0;
 
@@ -70,8 +79,6 @@ struct Layout {
     preview: Rect,
     footer: Rect,
     compose_btn: Rect,
-    reply_btn: Rect,
-    forward_btn: Rect,
     refresh_btn: Rect,
     search_btn: Rect,
     menu_btn: Rect,
@@ -87,38 +94,41 @@ fn layout(app: &App, size: Size, theme: &Theme) -> Layout {
     let available = bar.controls_layout(header, theme).content;
 
     let mut cursor = available.right();
-    let mut take = || {
+    let mut take = |width: f64| {
         let rect = Rect::from_xywh(
-            cursor - BUTTON,
+            cursor - width,
             header.center().y - BUTTON / 2.0,
-            BUTTON,
+            width,
             BUTTON,
         );
-        cursor -= BUTTON + 4.0;
+        cursor -= width + 4.0;
         rect
     };
-    let menu_btn = take();
-    let search_btn = take();
-    let refresh_btn = take();
-    let forward_btn = take();
-    let reply_btn = take();
-    let compose_btn = take();
+    let menu_btn = take(BUTTON);
+    let search_btn = take(BUTTON);
+    let refresh_btn = take(BUTTON);
+    let compose_width = if size.width >= 900.0 {
+        COMPOSE_BUTTON_W
+    } else {
+        BUTTON
+    };
+    let compose_btn = take(compose_width);
     let sidebar_btn = Rect::from_xywh(
-        available.x(),
+        available.x() + 2.0,
         header.center().y - BUTTON / 2.0,
         BUTTON,
         BUTTON,
     );
 
     let search_field = app.search_active.then(|| {
-        let x = sidebar_btn.right() + 6.0;
+        let x = sidebar_btn.right() + 8.0;
         let width = (compose_btn.x() - 8.0 - x).max(0.0);
-        Rect::from_xywh(
-            x,
-            header.center().y - theme.metrics.entry.height / 2.0,
-            width,
-            theme.metrics.entry.height,
-        )
+        let height = theme
+            .metrics
+            .entry
+            .height
+            .min((header.height() - 10.0).max(26.0));
+        Rect::from_xywh(x, header.center().y - height / 2.0, width, height)
     });
 
     let footer = Rect::from_xywh(0.0, size.height - FOOTER_HEIGHT, size.width, FOOTER_HEIGHT);
@@ -126,33 +136,49 @@ fn layout(app: &App, size: Size, theme: &Theme) -> Layout {
     let content_height = (footer.y() - content_y).max(0.0);
     let content = Rect::from_xywh(0.0, content_y, size.width, content_height);
 
+    // Trójdzielny widok: trzy karty z odstępami zamiast pełnoekranowych paneli.
+    let area = Rect::from_xywh(
+        CONTENT_MARGIN,
+        content.y() + CONTENT_MARGIN,
+        (size.width - 2.0 * CONTENT_MARGIN).max(1.0),
+        (content.height() - 2.0 * CONTENT_MARGIN).max(1.0),
+    );
     let sidebar_width = if app.sidebar_visible {
         if size.width >= 860.0 {
-            SIDEBAR_WIDTH
+            SIDEBAR_WIDTH.min((area.width() * 0.42).max(180.0))
         } else {
             // Wąskie okno: pasek boczny chowa się nad treścią (drawer),
             // bo inaczej nie byłoby jak przełączyć folderu.
-            SIDEBAR_WIDTH.min((size.width * 0.72).max(180.0))
+            SIDEBAR_WIDTH
+                .min((area.width() * 0.72).max(190.0))
+                .min(area.width())
         }
     } else {
         0.0
     };
     let sidebar_overlay = app.sidebar_visible && size.width < 860.0;
     let sidebar = (sidebar_width > 0.0)
-        .then(|| Rect::from_xywh(0.0, content_y, sidebar_width, content_height));
-    let list_x = if sidebar_overlay { 0.0 } else { sidebar_width };
-    let after_sidebar = size.width - list_x;
+        .then(|| Rect::from_xywh(area.x(), area.y(), sidebar_width, area.height()));
+    let list_x = if sidebar_overlay {
+        area.x()
+    } else if sidebar_width > 0.0 {
+        area.x() + sidebar_width + PANE_GAP
+    } else {
+        area.x()
+    };
+    let after_sidebar = (area.right() - list_x).max(1.0);
     let list_width = if after_sidebar < 620.0 {
-        (after_sidebar * 0.52).max(200.0)
+        (after_sidebar * 0.52).max(200.0).min(after_sidebar)
     } else {
         (after_sidebar * 0.34).clamp(300.0, 400.0)
     };
-    let list = Rect::from_xywh(list_x, content_y, list_width, content_height);
+    let list = Rect::from_xywh(list_x, area.y(), list_width, area.height());
+    let preview_x = list.right() + PANE_GAP;
     let preview = Rect::from_xywh(
-        list_x + list_width,
-        content_y,
-        (after_sidebar - list_width).max(0.0),
-        content_height,
+        preview_x,
+        area.y(),
+        (area.right() - preview_x).max(0.0),
+        area.height(),
     );
 
     Layout {
@@ -162,8 +188,6 @@ fn layout(app: &App, size: Size, theme: &Theme) -> Layout {
         preview,
         footer,
         compose_btn,
-        reply_btn,
-        forward_btn,
         refresh_btn,
         search_btn,
         menu_btn,
@@ -193,6 +217,7 @@ pub fn paint(app: &mut App, scene: &mut Scene, size: Size, theme: &Theme, text: 
         }
         View::Compose => paint_compose(app, &mut ctx, &lay, size),
         View::Account => paint_account(app, &mut ctx, &lay, size),
+        View::Prefs => paint_prefs(app, &mut ctx, &lay, size),
         View::About => paint_about(app, &mut ctx, &lay, size),
     }
 
@@ -233,12 +258,79 @@ fn context_menu_panel(app: &App, size: Size, theme: &Theme, text: &dyn TextLayou
 fn account_anchor(lay: &Layout) -> Option<Rect> {
     lay.sidebar.map(|sidebar| {
         Rect::from_xywh(
-            sidebar.x() + 6.0,
-            sidebar.y() + PAD - 4.0,
-            sidebar.width() - 12.0,
-            44.0,
+            sidebar.x() + 10.0,
+            sidebar.y() + 10.0,
+            (sidebar.width() - 20.0).max(0.0),
+            58.0,
         )
     })
+}
+
+fn is_hovered(app: &App, rect: Rect) -> bool {
+    app.pointer.is_some_and(|point| rect.contains(point))
+}
+
+/// Karta panelu w standardzie libLuna (jak w Plikach i Ustawieniach).
+fn paint_card(ctx: &mut PaintCtx, rect: Rect) {
+    paint_frosted_panel(ctx, rect, ctx.theme.radius.large);
+}
+
+/// Mały przycisk akcji w podglądzie (ikona + opcjonalna etykieta).
+fn action_pill(
+    app: &App,
+    ctx: &mut PaintCtx,
+    rect: Rect,
+    icon: IconName,
+    label: Option<&str>,
+    label_fg: Color,
+    active: bool,
+) {
+    let t = ctx.theme;
+    let hovered = is_hovered(app, rect);
+    if active {
+        ctx.scene
+            .fill_rounded_rect(rect, t.radius.small, t.colors.accent.scale_alpha(0.18));
+    } else if hovered {
+        ctx.scene
+            .fill_rounded_rect(rect, t.radius.small, hover_fill(&t));
+    } else {
+        paint_inner_surface(ctx, rect, t.radius.small);
+    }
+    let isz = 15.0;
+    if let Some(label) = label {
+        let ix = rect.x() + 10.0;
+        paint_icon_themed(
+            ctx,
+            icon,
+            Rect::from_xywh(ix, rect.center().y - isz / 2.0, isz, isz),
+            label_fg,
+            IconTheme::Monochrome,
+        );
+        let size = t.typography.caption.size;
+        let tx = ix + isz + 6.0;
+        ctx.label_left_fit(
+            tx,
+            rect.center().y,
+            label,
+            size,
+            weight::MEDIUM,
+            label_fg,
+            (rect.right() - 8.0 - tx).max(0.0),
+        );
+    } else {
+        paint_icon_themed(
+            ctx,
+            icon,
+            Rect::from_xywh(
+                rect.center().x - isz / 2.0,
+                rect.center().y - isz / 2.0,
+                isz,
+                isz,
+            ),
+            label_fg,
+            IconTheme::Monochrome,
+        );
+    }
 }
 
 fn account_menu_panel(
@@ -260,25 +352,52 @@ fn paint_header(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, _size: Size) {
     let bar = HeaderBar::new().controls(ControlsSide::Right);
     bar.paint(ctx, lay.header, app.controls_hover);
 
-    // Lewa strona: przełącznik paska bocznego + tytuł/aktywne konto.
-    let colors = ctx.theme.colors;
-    icon_button(ctx, lay.sidebar_btn, IconName::List, true, false);
+    let theme = *ctx.theme;
+    let colors = theme.colors;
+    let hover = |rect: Rect| is_hovered(app, rect);
+    // Przełącznik paska bocznego — wspólna ikona libLuna jak w Files/Store/Editor.
+    if hover(lay.sidebar_btn) {
+        ctx.scene
+            .fill_rounded_rect(lay.sidebar_btn, theme.radius.small, hover_fill(&theme));
+    }
+    sidebar_icon(ctx, colors.text, lay.sidebar_btn, app.sidebar_visible);
+
+    // Lewa strona: nazwa „Mail” + bieżący folder/widok (gdy nie ma wyszukiwania).
     if lay.search_field.is_none() {
-        let x = lay.sidebar_btn.right() + 8.0;
+        let x = lay.sidebar_btn.right() + 10.0;
         let right = lay.compose_btn.x() - 8.0;
-        let title = app
-            .account()
-            .map(|account| account.email.clone())
-            .unwrap_or_else(|| app.tr("Luna Mail").to_owned());
-        ctx.label_left_fit(
-            x,
-            lay.header.center().y,
-            &title,
-            ctx.theme.typography.body.size,
-            weight::BOLD,
-            colors.text,
-            (right - x).max(0.0),
-        );
+        let brand = app.tr("Mail");
+        let brand_size = theme.typography.body.size;
+        let brand_w = ctx.measure(&brand, brand_size, weight::BOLD);
+        if x + brand_w < right {
+            ctx.label_left(
+                x,
+                lay.header.center().y,
+                &brand,
+                brand_size,
+                weight::BOLD,
+                colors.text,
+            );
+            let context = match app.view {
+                View::Mail => app.folder_name(),
+                View::Compose => app.tr("New message"),
+                View::Account => app.tr("Account settings"),
+                View::Prefs => app.tr("Application settings"),
+                View::About => app.tr("About Mail"),
+            };
+            let cx = x + brand_w + 10.0;
+            if cx + 24.0 < right {
+                ctx.label_left_fit(
+                    cx,
+                    lay.header.center().y + 1.0,
+                    &context,
+                    theme.typography.caption.size,
+                    weight::NORMAL,
+                    colors.dim_text,
+                    (right - cx).max(0.0),
+                );
+            }
+        }
     }
 
     if let Some(field) = lay.search_field {
@@ -286,26 +405,54 @@ fn paint_header(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, _size: Size) {
     }
 
     let can_compose = app.view == View::Mail;
-    icon_button(ctx, lay.compose_btn, IconName::Edit, can_compose, false);
-    icon_button(
-        ctx,
-        lay.reply_btn,
-        IconName::ChevronLeft,
-        can_compose && app.selected_message().is_some(),
-        false,
-    );
-    icon_button(
-        ctx,
-        lay.forward_btn,
-        IconName::ChevronRight,
-        can_compose && app.selected_message().is_some(),
-        false,
-    );
+    let compose_hovered = can_compose && hover(lay.compose_btn);
+    if lay.compose_btn.width() >= BUTTON + 12.0 {
+        let fill = if !can_compose {
+            colors.accent.scale_alpha(0.35)
+        } else if compose_hovered {
+            colors.accent.lerp(Color::WHITE, 0.12)
+        } else {
+            colors.accent
+        };
+        ctx.scene
+            .fill_rounded_rect(lay.compose_btn, theme.radius.medium, fill);
+        let isz = 16.0;
+        let ix = lay.compose_btn.x() + 14.0;
+        let cy = lay.compose_btn.center().y;
+        paint_icon_themed(
+            ctx,
+            IconName::Edit,
+            Rect::from_xywh(ix, cy - isz / 2.0, isz, isz),
+            colors.accent_fg,
+            IconTheme::Monochrome,
+        );
+        let label = app.tr("New message");
+        let tx = ix + isz + 8.0;
+        ctx.label_left_fit(
+            tx,
+            cy,
+            &label,
+            theme.typography.caption.size,
+            weight::BOLD,
+            colors.accent_fg,
+            (lay.compose_btn.right() - 12.0 - tx).max(0.0),
+        );
+    } else {
+        icon_button(
+            ctx,
+            lay.compose_btn,
+            IconName::Edit,
+            can_compose,
+            compose_hovered,
+            can_compose,
+        );
+    }
     icon_button(
         ctx,
         lay.refresh_btn,
         IconName::Refresh,
         app.view == View::Mail,
+        hover(lay.refresh_btn),
         false,
     );
     icon_button(
@@ -313,18 +460,46 @@ fn paint_header(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, _size: Size) {
         lay.search_btn,
         IconName::Search,
         app.view == View::Mail,
-        false,
+        hover(lay.search_btn),
+        app.search_active,
     );
-    icon_button(ctx, lay.menu_btn, IconName::Menu, true, false);
+    icon_button(
+        ctx,
+        lay.menu_btn,
+        IconName::Menu,
+        true,
+        hover(lay.menu_btn),
+        app.menu_button.is_open(),
+    );
 }
 
-fn icon_button(ctx: &mut PaintCtx, rect: Rect, icon: IconName, enabled: bool, _hovered: bool) {
-    let color = if enabled {
-        ctx.theme.colors.text
+fn icon_button(
+    ctx: &mut PaintCtx,
+    rect: Rect,
+    icon: IconName,
+    enabled: bool,
+    hovered: bool,
+    active: bool,
+) {
+    let theme = *ctx.theme;
+    if active && enabled {
+        ctx.scene.fill_rounded_rect(
+            rect,
+            theme.radius.small,
+            theme.colors.accent.scale_alpha(0.20),
+        );
+    } else if enabled && hovered {
+        ctx.scene
+            .fill_rounded_rect(rect, theme.radius.small, hover_fill(&theme));
+    }
+    let color = if !enabled {
+        theme.colors.dim_text.scale_alpha(0.45)
+    } else if active {
+        theme.colors.accent
     } else {
-        ctx.theme.colors.dim_text.scale_alpha(0.45)
+        theme.colors.text
     };
-    let inner = rect.deflate(Insets::symmetric(6.0, 6.0));
+    let inner = rect.deflate(Insets::symmetric(8.0, 8.0));
     // Pasek tytułu Luny jest monochromatyczny — pastelowe ikony zostają
     // w treści, ale kontrolki nie mogą wyglądać jak z innego systemu.
     paint_icon_themed(ctx, icon, inner, color, IconTheme::Monochrome);
@@ -334,40 +509,66 @@ fn paint_sidebar(app: &mut App, ctx: &mut PaintCtx, lay: &Layout) {
     let Some(sidebar) = lay.sidebar else {
         return;
     };
-    let colors = ctx.theme.colors;
-    ctx.scene.fill_rect(sidebar, colors.sidebar_bg);
-    ctx.scene.fill_rect(
-        Rect::from_xywh(sidebar.right() - 1.0, sidebar.y(), 1.0, sidebar.height()),
-        colors.border,
-    );
+    let theme = *ctx.theme;
+    let colors = theme.colors;
+    paint_card(ctx, sidebar);
 
-    // Konto na górze paska (avatar + adres). Klik otwiera listę kont.
+    // Konto na górze: karta z awatarem, nazwą i adresem. Klik otwiera listę kont.
     let account_row = account_anchor(lay).unwrap_or(Rect::ZERO);
-    if app.account_menu_open {
+    if app.account_menu_open || is_hovered(app, account_row) {
         ctx.scene
-            .fill_rounded_rect(account_row, ctx.theme.radius.small, colors.shade);
+            .fill_rounded_rect(account_row, theme.radius.medium, hover_fill(&theme));
+    } else {
+        paint_inner_surface(ctx, account_row, theme.radius.medium);
     }
-    let avatar_rect = Rect::from_xywh(sidebar.x() + PAD, sidebar.y() + PAD, 32.0, 32.0);
-    let label = app
-        .account()
-        .map(|account| account.label())
-        .unwrap_or_else(|| app.tr("Demo mode").to_owned());
+    let avatar_rect = Rect::from_xywh(
+        account_row.x() + 10.0,
+        account_row.center().y - 17.0,
+        34.0,
+        34.0,
+    );
     Avatar::new(sender_initials_label(app)).paint(ctx, avatar_rect);
     let chevron = Rect::from_xywh(
-        sidebar.right() - PAD - 14.0,
-        avatar_rect.center().y - 7.0,
+        account_row.right() - 12.0 - 14.0,
+        account_row.center().y - 7.0,
         14.0,
         14.0,
     );
+    let (title, subtitle) = match app.account() {
+        Some(account) if !account.display_name.trim().is_empty() => (
+            account.display_name.trim().to_owned(),
+            account.email.clone(),
+        ),
+        Some(account) => (account.email.clone(), String::new()),
+        None => (app.tr("Demo mode"), app.tr("Configure an account")),
+    };
+    let text_x = avatar_rect.right() + 10.0;
+    let text_w = (chevron.x() - 6.0 - text_x).max(0.0);
+    let title_y = if subtitle.is_empty() {
+        account_row.center().y
+    } else {
+        account_row.center().y - 9.0
+    };
     ctx.label_left_fit(
-        avatar_rect.right() + 8.0,
-        avatar_rect.center().y,
-        &label,
-        ctx.theme.typography.body.size,
-        weight::NORMAL,
+        text_x,
+        title_y,
+        &title,
+        theme.typography.body.size,
+        weight::BOLD,
         colors.text,
-        (chevron.x() - 6.0 - (avatar_rect.right() + 8.0)).max(0.0),
+        text_w,
     );
+    if !subtitle.is_empty() {
+        ctx.label_left_fit(
+            text_x,
+            account_row.center().y + 10.0,
+            &subtitle,
+            theme.typography.caption.size,
+            weight::NORMAL,
+            colors.dim_text,
+            text_w,
+        );
+    }
     paint_icon_themed(
         ctx,
         IconName::ChevronRight,
@@ -376,76 +577,87 @@ fn paint_sidebar(app: &mut App, ctx: &mut PaintCtx, lay: &Layout) {
         IconTheme::Monochrome,
     );
     app.hits.push((Hit::AccountMenu, account_row));
-    let separator_y = avatar_rect.bottom() + PAD;
-    ctx.scene.fill_rect(
-        Rect::from_xywh(
-            sidebar.x() + PAD,
-            separator_y,
-            sidebar.width() - 2.0 * PAD,
-            1.0,
-        ),
-        colors.border,
-    );
 
-    let mut y = separator_y + 6.0;
+    let folders_label = app.tr("Folders");
+    let mut y = account_row.bottom() + 14.0;
+    ctx.label_left(
+        sidebar.x() + 16.0,
+        y + 6.0,
+        &folders_label,
+        theme.typography.caption.size,
+        weight::BOLD,
+        colors.dim_text,
+    );
+    y += 20.0;
+    let starred_label = app.tr("Starred");
     for (index, folder) in app.folders.iter().enumerate() {
         let row = Rect::from_xywh(
-            sidebar.x() + 6.0,
+            sidebar.x() + 8.0,
             y,
-            sidebar.width() - 12.0,
+            (sidebar.width() - 16.0).max(0.0),
             FOLDER_ROW_HEIGHT,
         );
         let selected = index == app.folder_index;
         if selected {
-            ctx.scene.fill_rounded_rect(
-                row,
-                ctx.theme.radius.small,
-                colors.accent.scale_alpha(0.16),
-            );
+            ctx.scene
+                .fill_rounded_rect(row, theme.radius.medium, colors.accent);
+        } else if is_hovered(app, row) {
+            ctx.scene
+                .fill_rounded_rect(row, theme.radius.medium, hover_fill(&theme));
         }
-        let fg = if selected { colors.accent } else { colors.text };
-        let icon = folder_icon(folder.kind);
-        let icon_rect = Rect::from_xywh(row.x() + 8.0, row.center().y - 8.0, 16.0, 16.0);
-        paint_icon(ctx, icon, icon_rect, fg);
+        let fg = if selected {
+            colors.accent_fg
+        } else {
+            colors.text
+        };
+        let icon = folder_icon(folder.kind, &folder.name, &starred_label);
+        let icon_rect = Rect::from_xywh(row.x() + 10.0, row.center().y - 8.0, 16.0, 16.0);
+        paint_icon_themed(ctx, icon, icon_rect, fg, IconTheme::Monochrome);
         let count = if index == app.folder_index {
             app.messages.iter().filter(|item| !item.seen).count()
         } else {
             folder.unread
         };
-        let right = row.right() - 8.0;
+        let right = row.right() - 10.0;
         let count_w = if count > 0 {
             let text = count.to_string();
-            ctx.label_right(
-                right,
-                row.center().y,
+            let size = theme.typography.caption.size - 1.0;
+            let badge_w = ctx.measure(&text, size, weight::BOLD).max(10.0) + 12.0;
+            let badge = Rect::from_xywh(right - badge_w, row.center().y - 9.0, badge_w, 18.0);
+            let (badge_bg, badge_fg) = if selected {
+                (colors.accent_fg.scale_alpha(0.22), colors.accent_fg)
+            } else {
+                (colors.accent.scale_alpha(0.16), colors.accent)
+            };
+            ctx.scene
+                .fill_rounded_rect(badge, badge.height() / 2.0, badge_bg);
+            ctx.label_center(
+                badge.center().x,
+                badge.center().y,
                 &text,
-                ctx.theme.typography.caption.size,
+                size,
                 weight::BOLD,
-                if selected {
-                    colors.accent
-                } else {
-                    colors.dim_text
-                },
+                badge_fg,
             );
-            ctx.measure(&text, ctx.theme.typography.caption.size, weight::BOLD) + 8.0
+            badge_w + 6.0
         } else {
             0.0
         };
         ctx.label_left_fit(
-            icon_rect.right() + 8.0,
+            icon_rect.right() + 10.0,
             row.center().y,
             &folder.name,
-            ctx.theme.typography.body.size,
+            theme.typography.body.size,
             if selected {
                 weight::BOLD
             } else {
                 weight::NORMAL
             },
             fg,
-            (right - count_w - (icon_rect.right() + 8.0)).max(0.0),
+            (right - count_w - (icon_rect.right() + 10.0)).max(0.0),
         );
         app.hits.push((Hit::Folder(index), row));
-        y += FOLDER_ROW_HEIGHT;
+        y += FOLDER_ROW_HEIGHT + 2.0;
     }
 }
 
@@ -462,14 +674,20 @@ fn sender_initials_label(app: &App) -> String {
         .unwrap_or_else(|| "DM".to_owned())
 }
 
-fn folder_icon(kind: FolderKind) -> IconName {
+fn folder_icon(kind: FolderKind, name: &str, starred_label: &str) -> IconName {
     match kind {
         FolderKind::Inbox => IconName::Mail,
         FolderKind::Sent => IconName::ChevronRight,
         FolderKind::Drafts => IconName::Edit,
-        FolderKind::Trash => IconName::Close,
+        FolderKind::Trash => IconName::Trash,
         FolderKind::Archive => IconName::Archive,
-        FolderKind::Custom => IconName::Document,
+        FolderKind::Custom => {
+            if name.eq_ignore_ascii_case(starred_label) || name.eq_ignore_ascii_case("Starred") {
+                IconName::Star
+            } else {
+                IconName::Document
+            }
+        }
     }
 }
 
@@ -486,18 +704,83 @@ fn paint_list(app: &mut App, ctx: &mut PaintCtx, lay: &Layout) {
         app.swipe_row = None;
         app.swipe_at = None;
     }
-    let colors = ctx.theme.colors;
-    ctx.scene.fill_rect(list, colors.view_bg);
+    let theme = *ctx.theme;
+    let colors = theme.colors;
+    paint_card(ctx, list);
+
+    // Nagłówek karty listy: folder + liczba wiadomości.
+    let header = Rect::from_xywh(
+        list.x() + 8.0,
+        list.y() + 4.0,
+        (list.width() - 16.0).max(0.0),
+        LIST_HEADER_H - 8.0,
+    );
+    let icon_tile = Rect::from_xywh(header.x(), header.center().y - 13.0, 26.0, 26.0);
+    ctx.scene.fill_rounded_rect(
+        icon_tile,
+        theme.radius.small,
+        colors.accent.scale_alpha(0.16),
+    );
+    let starred_label = app.tr("Starred");
+    let current_icon = app
+        .folders
+        .get(app.folder_index)
+        .map(|folder| folder_icon(folder.kind, &folder.name, &starred_label))
+        .unwrap_or(IconName::Mail);
+    paint_icon_themed(
+        ctx,
+        current_icon,
+        Rect::from_xywh(
+            icon_tile.center().x - 8.0,
+            icon_tile.center().y - 8.0,
+            16.0,
+            16.0,
+        ),
+        colors.accent,
+        IconTheme::Monochrome,
+    );
+    let folder_name = app.folder_name();
+    let count_text = format!("{} {}", app.visible.len(), app.tr("messages"));
+    let count_w = ctx.measure(&count_text, theme.typography.caption.size, weight::NORMAL);
+    ctx.label_right(
+        header.right() - 2.0,
+        header.center().y,
+        &count_text,
+        theme.typography.caption.size,
+        weight::NORMAL,
+        colors.dim_text,
+    );
+    ctx.label_left_fit(
+        icon_tile.right() + 10.0,
+        header.center().y,
+        &folder_name,
+        theme.typography.body.size,
+        weight::BOLD,
+        colors.text,
+        (header.right() - count_w - 10.0 - (icon_tile.right() + 10.0)).max(0.0),
+    );
     ctx.scene.fill_rect(
-        Rect::from_xywh(list.right() - 1.0, list.y(), 1.0, list.height()),
-        colors.border,
+        Rect::from_xywh(
+            header.x(),
+            list.y() + LIST_HEADER_H - 1.0,
+            header.width(),
+            1.0,
+        ),
+        colors.border.scale_alpha(0.55),
     );
 
+    let rows_top = list.y() + LIST_HEADER_H;
     let rows_h = app.visible.len() as f64 * MESSAGE_ROW_HEIGHT;
-    let viewport_h = (list.height() - 12.0).max(0.0);
+    let viewport_h = (list.height() - LIST_HEADER_H - 10.0).max(0.0);
     app.list_viewport = viewport_h;
     let max_scroll = (rows_h - viewport_h).max(0.0);
     app.list_scroll = app.list_scroll.clamp(0.0, max_scroll);
+    let body_rect = Rect::from_xywh(
+        list.x() + 4.0,
+        rows_top,
+        (list.width() - 8.0).max(0.0),
+        viewport_h + 6.0,
+    );
 
     if app.visible.is_empty() {
         let title = if app.loading {
@@ -507,113 +790,129 @@ fn paint_list(app: &mut App, ctx: &mut PaintCtx, lay: &Layout) {
         } else {
             app.tr("Nothing matches your search")
         };
-        ctx.scene.push_clip(list);
-        let center = Point::new(list.center().x, list.center().y - 10.0);
-        paint_icon(
+        ctx.scene.push_clip(body_rect);
+        let center = Point::new(body_rect.center().x, body_rect.center().y - 10.0);
+        let tile = Rect::from_xywh(center.x - 24.0, center.y - 52.0, 48.0, 48.0);
+        ctx.scene
+            .fill_rounded_rect(tile, 16.0, colors.accent.scale_alpha(0.12));
+        paint_icon_themed(
             ctx,
             IconName::Mail,
-            Rect::from_xywh(center.x - 18.0, center.y - 44.0, 36.0, 36.0),
-            colors.dim_text.scale_alpha(0.6),
+            Rect::from_xywh(center.x - 12.0, center.y - 40.0, 24.0, 24.0),
+            colors.accent,
+            IconTheme::Monochrome,
         );
         ctx.label_center(
             center.x,
-            center.y,
+            center.y + 6.0,
             &title,
-            ctx.theme.typography.body.size,
-            weight::NORMAL,
+            theme.typography.body.size,
+            weight::MEDIUM,
             colors.dim_text,
         );
         ctx.scene.pop_clip();
         return;
     }
 
-    ctx.scene.push_clip(list);
-    let top = list.y() + 6.0;
+    ctx.scene.push_clip(body_rect);
     for (visible_index, message_index) in app.visible.iter().enumerate() {
-        let y = top + visible_index as f64 * MESSAGE_ROW_HEIGHT - app.list_scroll;
-        let row = Rect::from_xywh(list.x(), y, list.width(), MESSAGE_ROW_HEIGHT);
-        if row.bottom() < list.y() || row.y() > list.bottom() {
+        let y = rows_top + visible_index as f64 * MESSAGE_ROW_HEIGHT - app.list_scroll;
+        let row = Rect::from_xywh(
+            list.x() + 6.0,
+            y,
+            (list.width() - 12.0).max(0.0),
+            MESSAGE_ROW_HEIGHT,
+        );
+        if row.bottom() < rows_top || row.y() > list.bottom() {
             continue;
         }
         let Some(message) = app.messages.get(*message_index) else {
             continue;
         };
+        let pill = Rect::from_xywh(row.x(), row.y() + 2.0, row.width(), row.height() - 4.0);
         let selected = visible_index == app.selected;
-        let hovered = app
-            .pointer
-            .is_some_and(|point| row.contains(point) && point.x < list.right() - 8.0);
+        let hovered = app.pointer.is_some_and(|point| pill.contains(point));
 
         if selected {
-            ctx.scene.fill_rect(row, colors.accent.scale_alpha(0.16));
-            ctx.scene.fill_rect(
-                Rect::from_xywh(row.x(), row.y(), 3.0, row.height()),
+            ctx.scene
+                .fill_rounded_rect(pill, theme.radius.medium, colors.accent.scale_alpha(0.14));
+            ctx.scene.stroke_rounded_rect(
+                pill,
+                theme.radius.medium,
+                1.0,
+                colors.accent.scale_alpha(0.38),
+            );
+            ctx.scene.fill_rounded_rect(
+                Rect::from_xywh(pill.x() + 3.0, pill.y() + 12.0, 3.0, pill.height() - 24.0),
+                1.5,
                 colors.accent,
             );
         } else if hovered {
-            ctx.scene.fill_rect(row, colors.shade);
+            ctx.scene
+                .fill_rounded_rect(pill, theme.radius.medium, hover_fill(&theme));
         }
 
-        // Kropka nieprzeczytanej wiadomości.
         if !message.seen {
             ctx.scene.fill_circle(
-                Point::new(row.x() + 12.0, row.y() + 24.0),
+                Point::new(pill.x() + 14.0, pill.y() + 22.0),
                 3.5,
                 colors.accent,
             );
         }
 
-        let avatar_rect = Rect::from_xywh(row.x() + 22.0, row.y() + 14.0, 30.0, 30.0);
+        let avatar_rect = Rect::from_xywh(pill.x() + 24.0, pill.y() + 13.0, 34.0, 34.0);
         Avatar::new(sender_initials(message)).paint(ctx, avatar_rect);
 
-        let text_x = avatar_rect.right() + 10.0;
-        let right = row.right() - 10.0;
+        let text_x = avatar_rect.right() + 12.0;
+        let right = pill.right() - 12.0;
         let when = format_when(message.date, crate::model::now_secs());
-        let when_w = ctx.measure(&when, ctx.theme.typography.caption.size, weight::NORMAL);
+        let when_w = ctx.measure(&when, theme.typography.caption.size, weight::NORMAL);
         ctx.label_right(
             right,
-            row.y() + 18.0,
+            pill.y() + 18.0,
             &when,
-            ctx.theme.typography.caption.size,
+            theme.typography.caption.size,
             weight::NORMAL,
             colors.dim_text,
         );
         ctx.label_left_fit(
             text_x,
-            row.y() + 18.0,
+            pill.y() + 18.0,
             message.sender(),
-            ctx.theme.typography.body.size,
+            theme.typography.body.size,
             if message.seen {
-                weight::NORMAL
+                weight::MEDIUM
             } else {
                 weight::BOLD
             },
-            if message.seen {
-                colors.text
-            } else {
-                colors.text
-            },
+            colors.text,
             (right - when_w - 8.0 - text_x).max(0.0),
         );
 
         // Ikony po prawej stronie tematu: gwiazdka i spinacz.
         let mut icon_right = right;
-        let caption = ctx.theme.typography.caption.size;
         if message.has_attachment {
-            let rect = Rect::from_xywh(icon_right - 14.0, row.y() + 34.0, 14.0, 14.0);
-            paint_icon(ctx, IconName::Document, rect, colors.dim_text);
+            let rect = Rect::from_xywh(icon_right - 14.0, pill.y() + 32.0, 14.0, 14.0);
+            paint_icon_themed(
+                ctx,
+                IconName::Document,
+                rect,
+                colors.dim_text,
+                IconTheme::Monochrome,
+            );
             icon_right -= 18.0;
         }
         if message.flagged {
-            let rect = Rect::from_xywh(icon_right - 14.0, row.y() + 34.0, 14.0, 14.0);
+            let rect = Rect::from_xywh(icon_right - 14.0, pill.y() + 32.0, 14.0, 14.0);
             paint_icon(ctx, IconName::Star, rect, colors.warning);
             icon_right -= 18.0;
         }
 
         ctx.label_left_fit(
             text_x,
-            row.y() + 39.0,
+            pill.y() + 39.0,
             message.subject_or_placeholder(),
-            ctx.theme.typography.body.size,
+            theme.typography.body.size,
             if message.seen {
                 weight::NORMAL
             } else {
@@ -629,9 +928,9 @@ fn paint_list(app: &mut App, ctx: &mut PaintCtx, lay: &Layout) {
         };
         ctx.label_left_fit(
             text_x,
-            row.y() + 58.0,
+            pill.y() + 58.0,
             &snippet,
-            caption,
+            theme.typography.caption.size,
             weight::NORMAL,
             colors.dim_text,
             (right - text_x).max(0.0),
@@ -641,38 +940,49 @@ fn paint_list(app: &mut App, ctx: &mut PaintCtx, lay: &Layout) {
         if app.swipe_row == Some(visible_index) && app.swipe_dx.abs() > 0.0 {
             let progress = (app.swipe_dx.abs() / SWIPE_THRESHOLD).clamp(0.0, 1.0);
             let (icon, color, area) = if app.swipe_dx > 0.0 {
-                let w = row.width() * 0.22 * progress;
+                let w = pill.width() * 0.22 * progress;
                 (
                     IconName::Close,
                     colors.error,
-                    Rect::from_xywh(row.right() - w, row.y(), w, row.height()),
+                    Rect::from_xywh(pill.right() - w, pill.y(), w, pill.height()),
                 )
             } else {
-                let w = row.width() * 0.22 * progress;
+                let w = pill.width() * 0.22 * progress;
                 (
                     IconName::Archive,
                     colors.accent,
-                    Rect::from_xywh(row.x(), row.y(), w, row.height()),
+                    Rect::from_xywh(pill.x(), pill.y(), w, pill.height()),
                 )
             };
             if area.width() > 0.0 {
-                ctx.scene.fill_rect(area, color.scale_alpha(0.75));
+                ctx.scene
+                    .fill_rounded_rect(area, theme.radius.small, color.scale_alpha(0.75));
                 if progress > 0.35 {
                     let icon_rect =
                         Rect::from_xywh(area.center().x - 8.0, area.center().y - 8.0, 16.0, 16.0);
-                    paint_icon(ctx, icon, icon_rect, libluna_core::Color::WHITE);
+                    paint_icon(ctx, icon, icon_rect, Color::WHITE);
                 }
             }
         }
 
-        ctx.scene.fill_rect(
-            Rect::from_xywh(row.x() + 10.0, row.bottom() - 1.0, row.width() - 20.0, 1.0),
-            colors.border.scale_alpha(0.6),
-        );
-        app.hits.push((Hit::Message(visible_index), row));
+        if !selected {
+            ctx.scene.fill_rect(
+                Rect::from_xywh(text_x, row.bottom() - 1.0, (right - text_x).max(0.0), 1.0),
+                colors.border.scale_alpha(0.45),
+            );
+        }
+        app.hits.push((Hit::Message(visible_index), pill));
     }
     ctx.scene.pop_clip();
-    paint_scrollbar(ctx, list, app.list_scroll, rows_h, viewport_h);
+    paint_scrollbar(
+        ctx,
+        body_rect,
+        list,
+        app,
+        app.list_scroll,
+        rows_h,
+        viewport_h,
+    );
 }
 
 fn paint_preview(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, _size: Size) {
@@ -680,31 +990,36 @@ fn paint_preview(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, _size: Size) {
     if preview.width() <= 40.0 {
         return;
     }
-    let colors = ctx.theme.colors;
-    ctx.scene.fill_rect(preview, colors.view_bg);
+    let theme = *ctx.theme;
+    let colors = theme.colors;
+    paint_card(ctx, preview);
 
     let Some(message) = app.selected_message().cloned() else {
         let center = preview.center();
         ctx.scene.push_clip(preview);
-        paint_icon(
+        let tile = Rect::from_xywh(center.x - 30.0, center.y - 78.0, 60.0, 60.0);
+        ctx.scene
+            .fill_rounded_rect(tile, 20.0, colors.accent.scale_alpha(0.12));
+        paint_icon_themed(
             ctx,
             IconName::Mail,
-            Rect::from_xywh(center.x - 22.0, center.y - 70.0, 44.0, 44.0),
-            colors.dim_text.scale_alpha(0.5),
+            Rect::from_xywh(center.x - 15.0, center.y - 63.0, 30.0, 30.0),
+            colors.accent,
+            IconTheme::Monochrome,
         );
         ctx.label_center(
             center.x,
-            center.y - 20.0,
+            center.y - 2.0,
             &app.tr("Select a message"),
-            ctx.theme.typography.heading.size,
+            theme.typography.heading.size,
             weight::BOLD,
-            colors.dim_text,
+            colors.text,
         );
         ctx.label_center(
             center.x,
-            center.y + 4.0,
+            center.y + 22.0,
             &app.tr("The message body will appear here"),
-            ctx.theme.typography.body.size,
+            theme.typography.body.size,
             weight::NORMAL,
             colors.dim_text,
         );
@@ -713,7 +1028,7 @@ fn paint_preview(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, _size: Size) {
             let button = Button::new(label).variant(ButtonVariant::Suggested);
             let w = button.width(ctx.text, ctx.theme);
             let h = button.height(ctx.theme);
-            let rect = Rect::from_xywh(center.x - w / 2.0, center.y + 34.0, w, h);
+            let rect = Rect::from_xywh(center.x - w / 2.0, center.y + 52.0, w, h);
             button.paint(ctx, rect);
             app.hits.push((Hit::Configure, rect));
         }
@@ -722,36 +1037,35 @@ fn paint_preview(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, _size: Size) {
     };
 
     // Nagłówek podglądu.
-    let inner_x = preview.x() + PAD + 4.0;
-    let inner_right = preview.right() - PAD - 4.0;
-    let mut y = preview.y() + PAD;
+    let inner_x = preview.x() + 16.0;
+    let inner_right = preview.right() - 16.0;
+    let mut y = preview.y() + 14.0;
     ctx.label_left_fit(
         inner_x,
         y + 10.0,
         message.subject_or_placeholder(),
-        ctx.theme.typography.heading.size,
+        theme.typography.heading.size,
         weight::BOLD,
         colors.text,
         (inner_right - inner_x).max(0.0),
     );
-    y += 26.0;
+    y += 30.0;
 
-    let avatar_rect = Rect::from_xywh(inner_x, y, 30.0, 30.0);
+    let avatar_rect = Rect::from_xywh(inner_x, y, 34.0, 34.0);
     Avatar::new(sender_initials(&message)).paint(ctx, avatar_rect);
     let sender = if message.from_addr.is_empty() {
         message.sender().to_owned()
     } else {
         format!("{} <{}>", message.sender(), message.from_addr)
     };
-    // Data po prawej zabiera miejsce — nadawca nie może wejść jej pod spód.
     let when = format_full_date(message.date);
-    let when_w = ctx.measure(&when, ctx.theme.typography.caption.size, weight::NORMAL);
-    let text_width = (inner_right - when_w - 10.0 - (avatar_rect.right() + 8.0)).max(0.0);
+    let when_w = ctx.measure(&when, theme.typography.caption.size, weight::NORMAL);
+    let text_width = (inner_right - when_w - 10.0 - (avatar_rect.right() + 10.0)).max(0.0);
     ctx.label_left_fit(
-        avatar_rect.right() + 8.0,
-        y + 9.0,
+        avatar_rect.right() + 10.0,
+        y + 10.0,
         &sender,
-        ctx.theme.typography.body.size,
+        theme.typography.body.size,
         weight::BOLD,
         colors.text,
         text_width,
@@ -762,43 +1076,97 @@ fn paint_preview(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, _size: Size) {
         format!("{}: {}", app.tr("To"), message.to_addr)
     };
     ctx.label_left_fit(
-        avatar_rect.right() + 8.0,
-        y + 24.0,
+        avatar_rect.right() + 10.0,
+        y + 26.0,
         &to,
-        ctx.theme.typography.caption.size,
+        theme.typography.caption.size,
         weight::NORMAL,
         colors.dim_text,
         text_width,
     );
     ctx.label_right(
         inner_right,
-        y + 9.0,
+        y + 10.0,
         &when,
-        ctx.theme.typography.caption.size,
+        theme.typography.caption.size,
         weight::NORMAL,
         colors.dim_text,
     );
-    y += 38.0;
+    y += 44.0;
 
-    // Przyciski odpowiedzi i przekazania.
-    let reply = Button::new(app.tr("Reply")).variant(ButtonVariant::Flat);
-    let forward = Button::new(app.tr("Forward")).variant(ButtonVariant::Flat);
-    let h = reply.height(ctx.theme);
-    let forward_w = forward.width(ctx.text, ctx.theme);
-    let reply_w = reply.width(ctx.text, ctx.theme);
-    let forward_rect = Rect::from_xywh(inner_right - forward_w, y, forward_w, h);
-    let reply_rect = Rect::from_xywh(forward_rect.x() - 6.0 - reply_w, y, reply_w, h);
-    reply.paint(ctx, reply_rect);
-    forward.paint(ctx, forward_rect);
+    // Pasek akcji podglądu: Odpowiedz, Przekaż, gwiazdka, usuń.
+    let h = 28.0;
+    let gap = 6.0;
+    let icon_btn = 30.0;
+    let wide = (inner_right - inner_x) >= 360.0;
+    let reply_label = app.tr("Reply");
+    let forward_label = app.tr("Forward");
+    let caption = theme.typography.caption.size;
+    let reply_w = if wide {
+        10.0 + 15.0 + 6.0 + ctx.measure(&reply_label, caption, weight::MEDIUM) + 10.0
+    } else {
+        icon_btn
+    };
+    let forward_w = if wide {
+        10.0 + 15.0 + 6.0 + ctx.measure(&forward_label, caption, weight::MEDIUM) + 10.0
+    } else {
+        icon_btn
+    };
+    let delete_rect = Rect::from_xywh(inner_right - icon_btn, y, icon_btn, h);
+    let star_rect = Rect::from_xywh(delete_rect.x() - gap - icon_btn, y, icon_btn, h);
+    let forward_rect = Rect::from_xywh(star_rect.x() - gap - forward_w, y, forward_w, h);
+    let reply_rect = Rect::from_xywh(forward_rect.x() - gap - reply_w, y, reply_w, h);
+    action_pill(
+        app,
+        ctx,
+        reply_rect,
+        IconName::ChevronLeft,
+        wide.then_some(reply_label.as_str()),
+        colors.text,
+        false,
+    );
+    action_pill(
+        app,
+        ctx,
+        forward_rect,
+        IconName::ChevronRight,
+        wide.then_some(forward_label.as_str()),
+        colors.text,
+        false,
+    );
+    action_pill(
+        app,
+        ctx,
+        star_rect,
+        IconName::Star,
+        None,
+        if message.flagged {
+            colors.warning
+        } else {
+            colors.text
+        },
+        message.flagged,
+    );
+    action_pill(
+        app,
+        ctx,
+        delete_rect,
+        IconName::Trash,
+        None,
+        colors.dim_text,
+        false,
+    );
     app.hits.push((Hit::Reply, reply_rect));
     app.hits.push((Hit::Forward, forward_rect));
-    y += h + 10.0;
+    app.hits.push((Hit::ToggleStar, star_rect));
+    app.hits.push((Hit::DeleteMessage, delete_rect));
+    y += h + 12.0;
 
     ctx.scene.fill_rect(
         Rect::from_xywh(inner_x, y, (inner_right - inner_x).max(0.0), 1.0),
-        colors.border,
+        colors.border.scale_alpha(0.6),
     );
-    y += 10.0;
+    y += 12.0;
 
     let remote_images = app
         .open_body
@@ -809,24 +1177,33 @@ fn paint_preview(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, _size: Size) {
     let images_key = format!("{}/{}", app.folder_name(), message.id);
     let images_allowed = app.images_allowed.contains(&images_key);
     if !remote_images.is_empty() && (!images_allowed || app.images_loading) {
-        let bar_h = if images_allowed { 30.0 } else { 56.0 };
+        let bar_h = if images_allowed { 30.0 } else { 58.0 };
         let bar = Rect::from_xywh(inner_x, y, (inner_right - inner_x).max(0.0), bar_h);
-        ctx.scene
-            .fill_rounded_rect(bar, ctx.theme.radius.small, colors.shade);
-        ctx.scene
-            .stroke_rounded_rect(bar, ctx.theme.radius.small, 1.0, colors.border);
+        paint_inner_surface(ctx, bar, theme.radius.medium);
+        ctx.scene.stroke_rounded_rect(
+            bar,
+            theme.radius.medium,
+            1.0,
+            colors.accent.scale_alpha(0.35),
+        );
         if images_allowed {
             ctx.label_left(
-                bar.x() + 10.0,
+                bar.x() + 12.0,
                 bar.center().y,
                 &app.tr("Loading remote images…"),
-                ctx.theme.typography.caption.size,
+                caption,
                 weight::NORMAL,
                 colors.dim_text,
             );
         } else {
-            let icon = Rect::from_xywh(bar.x() + 10.0, bar.y() + 12.0, 16.0, 16.0);
-            paint_icon(ctx, IconName::ImageOff, icon, colors.accent);
+            let icon = Rect::from_xywh(bar.x() + 12.0, bar.y() + 13.0, 16.0, 16.0);
+            paint_icon_themed(
+                ctx,
+                IconName::ImageOff,
+                icon,
+                colors.accent,
+                IconTheme::Monochrome,
+            );
             let button = Button::new(app.tr("Load images")).variant(ButtonVariant::Suggested);
             let bw = button.width(ctx.text, ctx.theme);
             let bh = button.height(ctx.theme);
@@ -836,18 +1213,18 @@ fn paint_preview(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, _size: Size) {
             let text_w = (button_rect.x() - 8.0 - text_x).max(0.0);
             ctx.label_left_fit(
                 text_x,
-                bar.y() + 17.0,
+                bar.y() + 18.0,
                 &app.tr("Remote images are blocked"),
-                ctx.theme.typography.body.size,
+                theme.typography.body.size,
                 weight::BOLD,
                 colors.text,
                 text_w,
             );
             ctx.label_left_fit(
                 text_x,
-                bar.y() + 36.0,
+                bar.y() + 38.0,
                 &app.tr("Loading them reveals your IP address and lets the sender track that you opened the message"),
-                ctx.theme.typography.caption.size,
+                caption,
                 weight::NORMAL,
                 colors.dim_text,
                 text_w,
@@ -855,7 +1232,7 @@ fn paint_preview(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, _size: Size) {
             button.paint(ctx, button_rect);
             app.hits.push((Hit::LoadImages, button_rect));
         }
-        y += bar_h + 8.0;
+        y += bar_h + 10.0;
     }
 
     let body_rect = Rect::from_xywh(
@@ -927,7 +1304,7 @@ fn paint_preview(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, _size: Size) {
     let attachments_h = if body.attachments.is_empty() {
         0.0
     } else {
-        26.0 + body.attachments.len() as f64 * 26.0
+        28.0 + body.attachments.len() as f64 * 36.0
     };
     let content_h = body_height + attachments_h + 12.0;
     let max_scroll = (content_h - body_rect.height()).max(0.0);
@@ -966,38 +1343,63 @@ fn paint_preview(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, _size: Size) {
         body_bottom_y = line_y;
     }
     if !body.attachments.is_empty() {
-        let mut attach_y = body_bottom_y + 8.0;
+        let mut attach_y = body_bottom_y + 10.0;
         ctx.label_left(
             body_rect.x(),
             attach_y + 6.0,
             &app.tr("Attachments"),
-            ctx.theme.typography.caption.size,
+            caption,
             weight::BOLD,
             colors.dim_text,
         );
         attach_y += 24.0;
         for (index, attachment) in body.attachments.iter().enumerate() {
-            let row = Rect::from_xywh(body_rect.x(), attach_y, body_rect.width(), 24.0);
-            let icon = Rect::from_xywh(row.x(), row.y() + 5.0, 14.0, 14.0);
-            paint_icon(ctx, IconName::Attachment, icon, colors.accent);
-            let label = format!("{}  ·  {}", attachment.name, attachment.size_label());
+            let row = Rect::from_xywh(body_rect.x(), attach_y, body_rect.width(), 32.0);
+            if is_hovered(app, row) {
+                ctx.scene
+                    .fill_rounded_rect(row, theme.radius.small, hover_fill(&theme));
+            } else {
+                paint_inner_surface(ctx, row, theme.radius.small);
+            }
+            let icon = Rect::from_xywh(row.x() + 12.0, row.center().y - 7.0, 14.0, 14.0);
+            paint_icon_themed(
+                ctx,
+                IconName::Attachment,
+                icon,
+                colors.accent,
+                IconTheme::Monochrome,
+            );
+            let size_label = attachment.size_label();
+            let size_w = ctx.measure(&size_label, caption, weight::NORMAL);
+            let label_x = icon.right() + 8.0;
+            let label_w = (row.right() - 12.0 - size_w - 10.0 - label_x).max(0.0);
             ctx.label_left_fit(
-                icon.right() + 6.0,
+                label_x,
                 row.center().y,
-                &label,
-                ctx.theme.typography.caption.size,
-                weight::NORMAL,
+                &attachment.name,
+                caption,
+                weight::MEDIUM,
                 colors.text,
-                (row.right() - icon.right() - 6.0).max(0.0),
+                label_w,
+            );
+            ctx.label_right(
+                row.right() - 12.0,
+                row.center().y,
+                &size_label,
+                caption,
+                weight::NORMAL,
+                colors.dim_text,
             );
             app.hits.push((Hit::Attachment(index), row));
-            attach_y += 26.0;
+            attach_y += 36.0;
         }
     }
     ctx.scene.pop_clip();
     paint_scrollbar(
         ctx,
         body_rect,
+        preview,
+        app,
         app.body_scroll,
         content_h,
         body_rect.height(),
@@ -1007,6 +1409,8 @@ fn paint_preview(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, _size: Size) {
 fn paint_scrollbar(
     ctx: &mut PaintCtx,
     area: Rect,
+    frame: Rect,
+    app: &App,
     offset: f64,
     content_height: f64,
     viewport: f64,
@@ -1014,110 +1418,162 @@ fn paint_scrollbar(
     if content_height <= viewport + 1.0 || viewport <= 0.0 {
         return;
     }
-    let thickness = 6.0;
-    let track = Rect::from_xywh(
-        area.right() - thickness - 2.0,
-        area.y() + 2.0,
-        thickness,
-        (area.height() - 4.0).max(0.0),
-    );
-    let ratio = (viewport / content_height).clamp(0.0, 1.0);
-    let thumb_h = (track.height() * ratio).max(24.0);
-    let max_offset = (content_height - viewport).max(1.0);
-    let progress = (offset / max_offset).clamp(0.0, 1.0);
-    let thumb_y = track.y() + (track.height() - thumb_h) * progress;
-    ctx.scene.fill_rounded_rect(
-        Rect::from_xywh(track.x(), thumb_y, thickness, thumb_h),
-        thickness / 2.0,
-        ctx.theme.colors.dim_text.scale_alpha(0.35),
-    );
+    let bar = edge_scrollbar_viewport(area, frame, ctx.theme);
+    let hovered = app
+        .pointer
+        .is_some_and(|p| scrollbar_hover_at(bar, p, ctx.theme));
+    paint_overlay_scrollbar(ctx, bar, offset, content_height, hovered);
 }
 
 fn paint_footer(app: &mut App, ctx: &mut PaintCtx, lay: &Layout) {
     let footer = lay.footer;
-    let colors = ctx.theme.colors;
-    ctx.scene.fill_rect(footer, colors.headerbar_bg);
+    let theme = *ctx.theme;
+    let colors = theme.colors;
+    let fill = if glass::enabled(&theme) {
+        colors.window_bg.scale_alpha(0.45)
+    } else {
+        colors.window_bg
+    };
+    ctx.scene.fill_rect(footer, fill);
     ctx.scene.fill_rect(
-        Rect::from_xywh(footer.x(), footer.y(), footer.width(), 1.0),
-        colors.border,
+        Rect::from_xywh(
+            footer.x() + CONTENT_MARGIN,
+            footer.y(),
+            (footer.width() - 2.0 * CONTENT_MARGIN).max(0.0),
+            1.0,
+        ),
+        colors.border.scale_alpha(0.5),
     );
-    let count = app.visible.len();
-    let total = format!("{count} {}", app.tr("messages"));
-    let status = if app.demo {
+    let caption = theme.typography.caption.size;
+    let total = app.visible.len();
+    let unread = app.messages.iter().filter(|item| !item.seen).count();
+    let left = if app.demo {
         format!(
-            "{}  ·  {}  ·  {}",
+            "{}  ·  {}",
             app.tr("Demo mode"),
-            total,
             app.tr("Configure an account")
         )
     } else {
-        let unread = app
-            .messages
-            .iter()
-            .filter(|item| !item.seen)
-            .count()
-            .to_string();
+        app.account()
+            .map(|account| account.email.clone())
+            .unwrap_or_default()
+    };
+    let right = if unread > 0 {
         format!(
-            "{}  ·  {}  ·  {} {}",
-            app.account()
-                .map(|account| account.email.clone())
-                .unwrap_or_default(),
-            total,
-            unread,
+            "{total} {}  ·  {unread} {}",
+            app.tr("messages"),
             app.tr("unread")
         )
+    } else {
+        format!("{total} {}", app.tr("messages"))
     };
-    ctx.label_left_fit(
-        footer.x() + PAD,
+    let right_w = ctx.measure(&right, caption, weight::NORMAL);
+    let max_left = (footer.width() - 2.0 * CONTENT_MARGIN - 4.0 - right_w - 12.0).max(0.0);
+    if max_left > 24.0 {
+        ctx.label_left_fit(
+            footer.x() + CONTENT_MARGIN + 2.0,
+            footer.center().y,
+            &left,
+            caption,
+            weight::NORMAL,
+            colors.dim_text,
+            max_left,
+        );
+    }
+    ctx.label_right(
+        footer.right() - CONTENT_MARGIN - 2.0,
         footer.center().y,
-        &status,
-        ctx.theme.typography.caption.size,
+        &right,
+        caption,
         weight::NORMAL,
         colors.dim_text,
-        (footer.width() - 2.0 * PAD).max(0.0),
     );
 }
 
 fn paint_compose(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, size: Size) {
-    let colors = ctx.theme.colors;
-    let card = centered_card(lay.content, size, 700.0, 30.0);
-    ctx.scene
-        .fill_rounded_rect(card, ctx.theme.radius.medium, colors.card_bg);
-    ctx.scene
-        .stroke_rounded_rect(card, ctx.theme.radius.medium, 1.0, colors.border);
+    let theme = *ctx.theme;
+    let colors = theme.colors;
+    let card = centered_card(lay.content, size, 760.0, 24.0);
+    paint_frosted_panel(ctx, card, theme.radius.large);
 
-    let inner = card.deflate(Insets::symmetric(20.0, 16.0));
+    let inner = card.deflate(Insets::symmetric(22.0, 18.0));
+    let title_tile = Rect::from_xywh(inner.x(), inner.y() + 2.0, 30.0, 30.0);
+    ctx.scene.fill_rounded_rect(
+        title_tile,
+        theme.radius.small,
+        colors.accent.scale_alpha(0.14),
+    );
+    paint_icon_themed(
+        ctx,
+        IconName::Edit,
+        Rect::from_xywh(
+            title_tile.center().x - 8.0,
+            title_tile.center().y - 8.0,
+            16.0,
+            16.0,
+        ),
+        colors.accent,
+        IconTheme::Monochrome,
+    );
     ctx.label_left(
-        inner.x(),
-        inner.y() + 6.0,
+        title_tile.right() + 10.0,
+        title_tile.center().y,
         &app.tr("New message"),
-        ctx.theme.typography.heading.size,
+        theme.typography.heading.size,
         weight::BOLD,
         colors.text,
     );
 
-    let mut y = inner.y() + 30.0;
-    let label_w = 66.0;
-    let field_h = ctx.theme.metrics.entry.height.max(32.0);
-    let input_x = inner.x() + label_w;
-    let input_w = (inner.right() - input_x).max(0.0);
+    // Wyraźny przycisk załącznika w nagłówku formularza (ikona spinacza).
+    let attach_label = app.tr("Add attachment");
+    let attach_label_w = ctx.measure(&attach_label, theme.typography.caption.size, weight::MEDIUM);
+    let attach_pill_w = 10.0 + 15.0 + 6.0 + attach_label_w + 10.0;
+    let attach_pill = Rect::from_xywh(
+        inner.right() - attach_pill_w,
+        inner.y() + 2.0,
+        attach_pill_w,
+        30.0,
+    );
+    action_pill(
+        app,
+        ctx,
+        attach_pill,
+        IconName::Attachment,
+        Some(&attach_label),
+        colors.text,
+        false,
+    );
+    app.hits.push((Hit::ComposeAttach, attach_pill));
 
+    let mut y = title_tile.bottom() + 16.0;
+    let label_w = 66.0;
+    let field_h = theme.metrics.entry.height.max(32.0);
+    let fields_group = Rect::from_xywh(
+        inner.x(),
+        y,
+        inner.width(),
+        24.0 + 4.0 * field_h + 3.0 * 8.0,
+    );
+    paint_inner_surface(ctx, fields_group, theme.radius.medium);
     let rows = [
         (app.tr("To:"), 0usize),
         (app.tr("Cc:"), 1usize),
         (app.tr("Bcc:"), 2usize),
         (app.tr("Subject:"), 3usize),
     ];
+    let input_x = fields_group.x() + 12.0 + label_w;
+    let input_w = (fields_group.right() - 12.0 - input_x).max(0.0);
+    let mut fy = fields_group.y() + 12.0;
     for (label, index) in rows {
         ctx.label_left(
-            inner.x(),
-            y + field_h / 2.0,
+            fields_group.x() + 12.0,
+            fy + field_h / 2.0,
             &label,
-            ctx.theme.typography.body.size,
+            theme.typography.body.size,
             weight::NORMAL,
             colors.dim_text,
         );
-        let rect = Rect::from_xywh(input_x, y, input_w, field_h);
+        let rect = Rect::from_xywh(input_x, fy, input_w, field_h);
         match index {
             0 => app.compose.to.paint(ctx, rect),
             1 => app.compose.cc.paint(ctx, rect),
@@ -1131,77 +1587,86 @@ fn paint_compose(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, size: Size) {
             _ => ComposeField::Subject,
         };
         app.hits.push((Hit::ComposeField(field), rect));
-        y += field_h + 8.0;
+        fy += field_h + 8.0;
     }
+    y = fields_group.bottom() + 10.0;
 
     if let Some(error) = app.compose.error {
+        let banner = Rect::from_xywh(inner.x(), y, inner.width(), 26.0);
+        ctx.scene
+            .fill_rounded_rect(banner, theme.radius.small, colors.error.scale_alpha(0.12));
         ctx.label_left(
-            inner.x(),
-            y + 4.0,
+            banner.x() + 10.0,
+            banner.center().y,
             &app.tr(error),
-            ctx.theme.typography.caption.size,
-            weight::NORMAL,
+            theme.typography.caption.size,
+            weight::MEDIUM,
             colors.error,
         );
-        y += 18.0;
+        y += 34.0;
     }
 
-    y += 4.0;
-    ctx.scene.fill_rect(
-        Rect::from_xywh(inner.x(), y, inner.width(), 1.0),
-        colors.border,
-    );
-    y += 8.0;
-
     // Pasek załączników i przyciski na dole.
-    let buttons_h = ctx.theme.metrics.button.height;
+    let buttons_h = theme.metrics.button.height;
     let attachments_h = if app.compose.attachments.is_empty() {
         0.0
     } else {
-        24.0 + app.compose.attachments.len().min(4) as f64 * 22.0
+        30.0 + app.compose.attachments.len().min(4) as f64 * 34.0
     };
     let body_bottom = (inner.bottom() - buttons_h - 12.0 - attachments_h).max(y + 40.0);
     let body_rect = Rect::from_xywh(inner.x(), y, inner.width(), (body_bottom - y).max(0.0));
-    app.compose_body_width = (body_rect.width() - 2.0 * ctx.theme.spacing.sm).max(0.0);
+    app.compose_body_width = (body_rect.width() - 2.0 * theme.spacing.sm).max(0.0);
     app.compose.body.paint(ctx, body_rect);
     app.hits
         .push((Hit::ComposeField(ComposeField::Body), body_rect));
     y = body_bottom + 8.0;
 
     for (index, attachment) in app.compose.attachments.iter().take(4).enumerate() {
-        let row = Rect::from_xywh(inner.x(), y, inner.width(), 20.0);
-        let icon = Rect::from_xywh(row.x(), row.y() + 3.0, 14.0, 14.0);
-        paint_icon(ctx, IconName::Document, icon, colors.dim_text);
+        let row = Rect::from_xywh(inner.x(), y, inner.width(), 28.0);
+        paint_inner_surface(ctx, row, theme.radius.small);
+        let icon = Rect::from_xywh(row.x() + 10.0, row.center().y - 7.0, 14.0, 14.0);
+        paint_icon_themed(
+            ctx,
+            IconName::Document,
+            icon,
+            colors.accent,
+            IconTheme::Monochrome,
+        );
         let label = format!("{}  ·  {}", attachment.name, attachment.size_label());
         ctx.label_left_fit(
-            icon.right() + 6.0,
+            icon.right() + 8.0,
             row.center().y,
             &label,
-            ctx.theme.typography.caption.size,
+            theme.typography.caption.size,
             weight::NORMAL,
             colors.text,
-            (row.right() - 40.0 - icon.right()).max(0.0),
+            (row.right() - 34.0 - icon.right()).max(0.0),
         );
         // „×” usuwa załącznik.
-        let remove = Rect::from_xywh(row.right() - 18.0, row.y() + 2.0, 16.0, 16.0);
-        paint_icon(
+        let remove = Rect::from_xywh(row.right() - 24.0, row.center().y - 9.0, 18.0, 18.0);
+        if is_hovered(app, remove) {
+            ctx.scene
+                .fill_rounded_rect(remove, theme.radius.small, hover_fill(&theme));
+        }
+        paint_icon_themed(
             ctx,
             IconName::Close,
-            remove.deflate(Insets::symmetric(2.0, 2.0)),
+            remove.deflate(Insets::symmetric(3.0, 3.0)),
             colors.dim_text,
+            IconTheme::Monochrome,
         );
         app.hits.push((Hit::RemoveAttachment(index), remove));
-        y += 22.0;
+        y += 34.0;
     }
     if app.compose.attachments.len() > 4 {
         ctx.label_left(
             inner.x(),
-            y + 8.0,
+            y + 6.0,
             &app.tr_args(
                 "+{n} more",
                 &[("n", &(app.compose.attachments.len() - 4).to_string())],
             ),
-            ctx.theme.typography.caption.size,
+            theme.typography.caption.size,
             weight::NORMAL,
             colors.dim_text,
         );
@@ -1231,132 +1696,197 @@ fn paint_compose(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, size: Size) {
     app.hits.push((Hit::ComposeCancel, cancel_rect));
     app.hits.push((Hit::ComposeSend, send_rect));
 
-    ctx.label_left(
-        attach_rect.right() + 10.0,
-        y + buttons_h / 2.0,
-        &app.tr("Ctrl+Enter sends · Esc returns"),
-        ctx.theme.typography.caption.size,
-        weight::NORMAL,
-        colors.dim_text,
-    );
+    let hint_x = attach_rect.right() + 10.0;
+    let hint_w = (cancel_rect.x() - 10.0 - hint_x).max(0.0);
+    if hint_w > 60.0 {
+        ctx.label_left_fit(
+            hint_x,
+            y + buttons_h / 2.0,
+            &app.tr("Ctrl+Enter sends · Esc returns"),
+            theme.typography.caption.size,
+            weight::NORMAL,
+            colors.dim_text,
+            hint_w,
+        );
+    }
 }
 
 fn paint_account(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, size: Size) {
-    let colors = ctx.theme.colors;
-    let card = centered_card(lay.content, size, 560.0, 24.0);
-    // Formularz jest krótszy niż okno — nie rozciągamy karty na całą wysokość.
-    let card = Rect::from_xywh(card.x(), card.y(), card.width(), card.height().min(470.0));
-    ctx.scene
-        .fill_rounded_rect(card, ctx.theme.radius.medium, colors.card_bg);
-    ctx.scene
-        .stroke_rounded_rect(card, ctx.theme.radius.medium, 1.0, colors.border);
+    let theme = *ctx.theme;
+    let colors = theme.colors;
+    let base = centered_card(lay.content, size, 580.0, 24.0);
+    // Karta mieści dokładnie formularz i jest wyśrodkowana w obszarze treści.
+    let wanted = if app.account_form.message.is_some() {
+        436.0
+    } else {
+        416.0
+    };
+    let card_h = base.height().min(wanted);
+    let card = Rect::from_xywh(
+        base.x(),
+        lay.content.y() + (lay.content.height() - card_h).max(0.0) / 2.0,
+        base.width(),
+        card_h,
+    );
+    paint_card(ctx, card);
 
-    let inner = card.deflate(Insets::symmetric(20.0, 16.0));
+    let inner = card.deflate(Insets::symmetric(16.0, 16.0));
+
+    // Nagłówek karty z kafelkiem ikony.
+    let tile = Rect::from_xywh(inner.x(), inner.y(), 36.0, 36.0);
+    ctx.scene
+        .fill_rounded_rect(tile, theme.radius.small, colors.accent.scale_alpha(0.14));
+    paint_icon_themed(
+        ctx,
+        IconName::User,
+        Rect::from_xywh(tile.x() + 10.0, tile.y() + 10.0, 16.0, 16.0),
+        colors.accent,
+        IconTheme::Monochrome,
+    );
     ctx.label_left(
-        inner.x(),
-        inner.y() + 6.0,
+        inner.x() + 46.0,
+        inner.y() + 11.0,
         &app.tr("Account settings"),
-        ctx.theme.typography.heading.size,
+        theme.typography.heading.size,
         weight::BOLD,
         colors.text,
     );
-    ctx.label_left(
-        inner.x(),
+    ctx.label_left_fit(
+        inner.x() + 46.0,
         inner.y() + 28.0,
         &app.tr("Use an app password if your provider requires it"),
-        ctx.theme.typography.caption.size,
+        theme.typography.caption.size,
         weight::NORMAL,
         colors.dim_text,
+        (inner.right() - inner.x() - 46.0).max(0.0),
     );
 
-    let field_h = ctx.theme.metrics.entry.height.max(32.0);
+    let field_h = theme.metrics.entry.height.max(32.0);
+    let gap = 6.0;
+    let surface_pad = 8.0;
     let label_w = 142.0;
     let port_w = 64.0;
-    let input_x = inner.x() + label_w;
-    let input_w = (inner.right() - input_x).max(0.0);
-    let mut y = inner.y() + 50.0;
+    let caption = theme.typography.caption.size;
+    let body = theme.typography.body.size;
+    let mut y = inner.y() + 48.0;
 
+    let section = |ctx: &mut PaintCtx, y: f64, label: &str| {
+        ctx.label_left(
+            inner.x() + 2.0,
+            y,
+            label,
+            caption,
+            weight::MEDIUM,
+            colors.dim_text,
+        );
+    };
+
+    // ——— konto ———
+    section(ctx, y, &app.tr("Account"));
+    y += 12.0;
+    let account_surface = Rect::from_xywh(
+        inner.x(),
+        y,
+        inner.width(),
+        4.0 * field_h + 3.0 * gap + 2.0 * surface_pad,
+    );
+    paint_inner_surface(ctx, account_surface, theme.radius.medium);
+
+    let field_x = inner.x() + 12.0;
+    let input_x = field_x + label_w;
+    let input_w = (inner.right() - 12.0 - input_x).max(0.0);
+    let mut fy = account_surface.y() + surface_pad;
     let row = |ctx: &mut PaintCtx, y: f64, label: &str| {
         ctx.label_left(
-            inner.x(),
+            field_x,
             y + field_h / 2.0,
             label,
-            ctx.theme.typography.body.size,
+            body,
             weight::NORMAL,
             colors.dim_text,
         );
     };
 
-    row(ctx, y, &app.tr("E-mail address"));
-    let email_rect = Rect::from_xywh(input_x, y, input_w, field_h);
+    row(ctx, fy, &app.tr("E-mail address"));
+    let email_rect = Rect::from_xywh(input_x, fy, input_w, field_h);
     app.account_form.email.paint(ctx, email_rect);
     app.hits
         .push((Hit::AccountField(AccountField::Email), email_rect));
-    y += field_h + 8.0;
+    fy += field_h + gap;
 
-    row(ctx, y, &app.tr("Display name"));
-    let display_rect = Rect::from_xywh(input_x, y, input_w, field_h);
+    row(ctx, fy, &app.tr("Display name"));
+    let display_rect = Rect::from_xywh(input_x, fy, input_w, field_h);
     app.account_form.display.paint(ctx, display_rect);
     app.hits
         .push((Hit::AccountField(AccountField::Display), display_rect));
-    y += field_h + 8.0;
+    fy += field_h + gap;
 
-    row(ctx, y, &app.tr("Login"));
-    let login_rect = Rect::from_xywh(input_x, y, input_w, field_h);
+    row(ctx, fy, &app.tr("Login"));
+    let login_rect = Rect::from_xywh(input_x, fy, input_w, field_h);
     app.account_form.login.paint(ctx, login_rect);
     app.hits
         .push((Hit::AccountField(AccountField::Login), login_rect));
-    y += field_h + 8.0;
+    fy += field_h + gap;
 
-    row(ctx, y, &app.tr("Password"));
-    let password_rect = Rect::from_xywh(input_x, y, input_w, field_h);
+    row(ctx, fy, &app.tr("Password"));
+    let password_rect = Rect::from_xywh(input_x, fy, input_w, field_h);
     app.account_form.password.paint(ctx, password_rect);
     app.hits
         .push((Hit::AccountField(AccountField::Password), password_rect));
     app.hits.push((
         Hit::PasswordPeek,
-        app.account_form
-            .password
-            .peek_rect(password_rect, ctx.theme),
+        app.account_form.password.peek_rect(password_rect, &theme),
     ));
-    y += field_h + 8.0;
+    y = account_surface.bottom() + 14.0;
 
-    // IMAP: host + port.
-    row(ctx, y, &app.tr("IMAP server"));
-    let imap_host_rect = Rect::from_xywh(input_x, y, input_w - port_w - 8.0, field_h);
-    let imap_port_rect = Rect::from_xywh(inner.right() - port_w, y, port_w, field_h);
+    // ——— serwery ———
+    section(ctx, y, &app.tr("Servers"));
+    y += 12.0;
+    let servers_surface = Rect::from_xywh(
+        inner.x(),
+        y,
+        inner.width(),
+        2.0 * field_h + gap + 2.0 * surface_pad,
+    );
+    paint_inner_surface(ctx, servers_surface, theme.radius.medium);
+    let content_right = inner.right() - 12.0;
+    let mut sy = servers_surface.y() + surface_pad;
+
+    row(ctx, sy, &app.tr("IMAP server"));
+    let imap_host_rect = Rect::from_xywh(input_x, sy, input_w - port_w - 8.0, field_h);
+    let imap_port_rect = Rect::from_xywh(content_right - port_w, sy, port_w, field_h);
     app.account_form.imap_host.paint(ctx, imap_host_rect);
     app.account_form.imap_port.paint(ctx, imap_port_rect);
     app.hits
         .push((Hit::AccountField(AccountField::ImapHost), imap_host_rect));
     app.hits
         .push((Hit::AccountField(AccountField::ImapPort), imap_port_rect));
-    y += field_h + 8.0;
+    sy += field_h + gap;
 
-    row(ctx, y, &app.tr("SMTP server"));
-    let smtp_host_rect = Rect::from_xywh(input_x, y, input_w - port_w - 8.0, field_h);
-    let smtp_port_rect = Rect::from_xywh(inner.right() - port_w, y, port_w, field_h);
+    row(ctx, sy, &app.tr("SMTP server"));
+    let smtp_host_rect = Rect::from_xywh(input_x, sy, input_w - port_w - 8.0, field_h);
+    let smtp_port_rect = Rect::from_xywh(content_right - port_w, sy, port_w, field_h);
     app.account_form.smtp_host.paint(ctx, smtp_host_rect);
     app.account_form.smtp_port.paint(ctx, smtp_port_rect);
     app.hits
         .push((Hit::AccountField(AccountField::SmtpHost), smtp_host_rect));
     app.hits
         .push((Hit::AccountField(AccountField::SmtpPort), smtp_port_rect));
-    y += field_h + 8.0;
+    y = servers_surface.bottom() + 12.0;
 
     if let Some(message) = &app.account_form.message {
         ctx.label_left_fit(
-            inner.x(),
-            y + 4.0,
+            inner.x() + 2.0,
+            y + 2.0,
             message,
-            ctx.theme.typography.caption.size,
+            caption,
             weight::NORMAL,
             colors.warning,
             inner.width(),
         );
     }
 
-    let buttons_h = ctx.theme.metrics.button.height;
+    let buttons_h = theme.metrics.button.height;
     let y = inner.bottom() - buttons_h;
     let save = Button::new(app.tr("Save")).variant(ButtonVariant::Suggested);
     let cancel = Button::new(app.tr("Cancel"));
@@ -1391,6 +1921,239 @@ fn paint_account(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, size: Size) {
     app.hits.push((Hit::AccountSave, save_rect));
 }
 
+fn paint_prefs(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, size: Size) {
+    let theme = *ctx.theme;
+    let colors = theme.colors;
+    let base = centered_card(lay.content, size, 640.0, 24.0);
+    let wanted = if app.prefs_form.message.is_some() {
+        500.0
+    } else {
+        480.0
+    };
+    let card_h = base.height().min(wanted);
+    let card = Rect::from_xywh(
+        base.x(),
+        lay.content.y() + (lay.content.height() - card_h).max(0.0) / 2.0,
+        base.width(),
+        card_h,
+    );
+    paint_card(ctx, card);
+    let inner = card.deflate(Insets::symmetric(16.0, 16.0));
+
+    // Nagłówek karty.
+    let tile = Rect::from_xywh(inner.x(), inner.y(), 36.0, 36.0);
+    ctx.scene
+        .fill_rounded_rect(tile, theme.radius.small, colors.accent.scale_alpha(0.14));
+    paint_icon_themed(
+        ctx,
+        IconName::Settings,
+        Rect::from_xywh(tile.x() + 10.0, tile.y() + 10.0, 16.0, 16.0),
+        colors.accent,
+        IconTheme::Monochrome,
+    );
+    ctx.label_left(
+        inner.x() + 46.0,
+        inner.y() + 11.0,
+        &app.tr("Application settings"),
+        theme.typography.heading.size,
+        weight::BOLD,
+        colors.text,
+    );
+    ctx.label_left_fit(
+        inner.x() + 46.0,
+        inner.y() + 28.0,
+        &app.tr("Composing, notifications, folders and background checking"),
+        theme.typography.caption.size,
+        weight::NORMAL,
+        colors.dim_text,
+        (inner.right() - inner.x() - 46.0).max(0.0),
+    );
+
+    let field_h = theme.metrics.entry.height.max(32.0);
+    let caption = theme.typography.caption.size;
+    let body = theme.typography.body.size;
+    let label_w = 150.0;
+    let mut y = inner.y() + 42.0;
+
+    let section = |ctx: &mut PaintCtx, y: f64, label: &str| {
+        ctx.label_left(
+            inner.x() + 2.0,
+            y,
+            label,
+            caption,
+            weight::MEDIUM,
+            colors.dim_text,
+        );
+    };
+
+    // ——— pisanie wiadomości ———
+    section(ctx, y, &app.tr("Composing"));
+    y += 12.0;
+    let compose_surface = Rect::from_xywh(inner.x(), y, inner.width(), 16.0 + field_h);
+    paint_inner_surface(ctx, compose_surface, theme.radius.medium);
+    let label_x = inner.x() + 12.0;
+    let input_x = label_x + label_w;
+    let input_w = (inner.right() - 12.0 - input_x).max(0.0);
+    let sig_rect = Rect::from_xywh(input_x, compose_surface.y() + 8.0, input_w, field_h);
+    ctx.label_left(
+        label_x,
+        sig_rect.center().y,
+        &app.tr("Signature"),
+        body,
+        weight::NORMAL,
+        colors.dim_text,
+    );
+    app.prefs_form.signature.paint(ctx, sig_rect);
+    app.hits
+        .push((Hit::PrefsField(PrefsField::Signature), sig_rect));
+    y = compose_surface.bottom() + 10.0;
+
+    // ——— powiadomienia i prywatność ———
+    section(ctx, y, &app.tr("Notifications and privacy"));
+    y += 12.0;
+    let notify_surface = Rect::from_xywh(inner.x(), y, inner.width(), 114.0);
+    paint_inner_surface(ctx, notify_surface, theme.radius.medium);
+    let row_w = (inner.width() - 16.0).max(0.0);
+    let (sw_w, sw_h) = Switch::new(true).size(&theme);
+
+    let row1 = Rect::from_xywh(inner.x() + 8.0, notify_surface.y() + 8.0, row_w, 42.0);
+    let sw1 = Rect::from_xywh(
+        row1.right() - 8.0 - sw_w,
+        row1.center().y - sw_h / 2.0,
+        sw_w,
+        sw_h,
+    );
+    let text_w = (sw1.x() - 8.0 - (row1.x() + 8.0)).max(0.0);
+    let mut switch = Switch::new(app.prefs_form.notifications);
+    switch.set_hovered(is_hovered(app, row1));
+    switch.paint(ctx, sw1);
+    ctx.label_left(
+        row1.x() + 8.0,
+        row1.y() + 13.0,
+        &app.tr("New mail notifications"),
+        body,
+        weight::MEDIUM,
+        colors.text,
+    );
+    ctx.label_left_fit(
+        row1.x() + 8.0,
+        row1.y() + 30.0,
+        &app.tr("Show desktop notifications in the background"),
+        caption,
+        weight::NORMAL,
+        colors.dim_text,
+        text_w,
+    );
+    app.hits.push((Hit::PrefsToggleNotifications, row1));
+
+    let row2 = Rect::from_xywh(inner.x() + 8.0, row1.bottom() + 2.0, row_w, 54.0);
+    let sw2 = Rect::from_xywh(row2.right() - 8.0 - sw_w, row2.y() + 14.0, sw_w, sw_h);
+    let text_w = (sw2.x() - 8.0 - (row2.x() + 8.0)).max(0.0);
+    let mut switch = Switch::new(app.prefs_form.load_remote_images);
+    switch.set_hovered(is_hovered(app, row2));
+    switch.paint(ctx, sw2);
+    ctx.label_left(
+        row2.x() + 8.0,
+        row2.y() + 14.0,
+        &app.tr("Load remote images by default"),
+        body,
+        weight::MEDIUM,
+        colors.text,
+    );
+    ctx.label_left_fit(
+        row2.x() + 8.0,
+        row2.y() + 32.0,
+        &app.tr(
+            "Loading them reveals your IP address and lets the sender track that you opened the message",
+        ),
+        caption,
+        weight::NORMAL,
+        colors.dim_text,
+        text_w,
+    );
+    app.hits.push((Hit::PrefsToggleImages, row2));
+    y = notify_surface.bottom() + 10.0;
+
+    // ——— foldery i sprawdzanie w tle ———
+    section(ctx, y, &app.tr("Folders and background"));
+    y += 12.0;
+    let fields_surface = Rect::from_xywh(
+        inner.x(),
+        y,
+        inner.width(),
+        16.0 + 3.0 * field_h + 2.0 * 6.0,
+    );
+    paint_inner_surface(ctx, fields_surface, theme.radius.medium);
+    let mut fy = fields_surface.y() + 8.0;
+
+    let sent_rect = Rect::from_xywh(input_x, fy, input_w, field_h);
+    ctx.label_left(
+        label_x,
+        sent_rect.center().y,
+        &app.tr("Sent folder"),
+        body,
+        weight::NORMAL,
+        colors.dim_text,
+    );
+    app.prefs_form.sent_folder.paint(ctx, sent_rect);
+    app.hits
+        .push((Hit::PrefsField(PrefsField::SentFolder), sent_rect));
+    fy += field_h + 6.0;
+
+    let archive_rect = Rect::from_xywh(input_x, fy, input_w, field_h);
+    ctx.label_left(
+        label_x,
+        archive_rect.center().y,
+        &app.tr("Archive folder"),
+        body,
+        weight::NORMAL,
+        colors.dim_text,
+    );
+    app.prefs_form.archive_folder.paint(ctx, archive_rect);
+    app.hits
+        .push((Hit::PrefsField(PrefsField::ArchiveFolder), archive_rect));
+    fy += field_h + 6.0;
+
+    let poll_rect = Rect::from_xywh(input_x, fy, input_w.min(110.0), field_h);
+    ctx.label_left(
+        label_x,
+        poll_rect.center().y,
+        &app.tr("Check every (s)"),
+        body,
+        weight::NORMAL,
+        colors.dim_text,
+    );
+    app.prefs_form.poll_seconds.paint(ctx, poll_rect);
+    app.hits
+        .push((Hit::PrefsField(PrefsField::PollSeconds), poll_rect));
+    y = fields_surface.bottom() + 10.0;
+
+    if let Some(message) = &app.prefs_form.message {
+        ctx.label_left_fit(
+            inner.x() + 2.0,
+            y + 5.0,
+            message,
+            caption,
+            weight::NORMAL,
+            colors.warning,
+            inner.width(),
+        );
+    }
+
+    let buttons_h = theme.metrics.button.height;
+    let by = inner.bottom() - buttons_h;
+    let save = Button::new(app.tr("Save")).variant(ButtonVariant::Suggested);
+    let cancel = Button::new(app.tr("Cancel"));
+    let save_w = save.width(ctx.text, ctx.theme);
+    let cancel_w = cancel.width(ctx.text, ctx.theme);
+    let save_rect = Rect::from_xywh(inner.right() - save_w, by, save_w, buttons_h);
+    let cancel_rect = Rect::from_xywh(save_rect.x() - 8.0 - cancel_w, by, cancel_w, buttons_h);
+    cancel.paint(ctx, cancel_rect);
+    save.paint(ctx, save_rect);
+    app.hits.push((Hit::PrefsCancel, cancel_rect));
+    app.hits.push((Hit::PrefsSave, save_rect));
+}
+
 fn paint_about(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, size: Size) {
     let colors = ctx.theme.colors;
     let card = centered_card(lay.content, size, 420.0, 20.0);
@@ -1401,29 +2164,24 @@ fn paint_about(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, size: Size) {
         card.width(),
         300.0f64.min(card.height()),
     );
-    ctx.scene
-        .fill_rounded_rect(card, ctx.theme.radius.medium, colors.card_bg);
-    ctx.scene
-        .stroke_rounded_rect(card, ctx.theme.radius.medium, 1.0, colors.border);
+    paint_card(ctx, card);
 
     let center = card.center();
     let icon_rect = Rect::from_xywh(center.x - 26.0, card.y() + 30.0, 52.0, 52.0);
-    ctx.scene.fill_circle(
-        Point::new(icon_rect.center().x, icon_rect.center().y),
-        26.0,
-        colors.accent.scale_alpha(0.16),
-    );
-    paint_icon(
+    ctx.scene
+        .fill_rounded_rect(icon_rect, 16.0, colors.accent.scale_alpha(0.14));
+    paint_icon_themed(
         ctx,
         IconName::Mail,
-        icon_rect.deflate(Insets::symmetric(12.0, 12.0)),
+        icon_rect.deflate(Insets::symmetric(13.0, 13.0)),
         colors.accent,
+        IconTheme::Monochrome,
     );
 
     ctx.label_center(
         center.x,
         card.y() + 106.0,
-        "Luna Mail",
+        &app.tr("Mail"),
         ctx.theme.typography.title.size,
         weight::BOLD,
         colors.text,
@@ -1482,10 +2240,7 @@ fn paint_toast(app: &App, ctx: &mut PaintCtx, size: Size) {
         width,
         height,
     );
-    ctx.scene
-        .fill_rounded_rect(rect, height / 2.0, ctx.theme.colors.card_bg);
-    ctx.scene
-        .stroke_rounded_rect(rect, height / 2.0, 1.0, ctx.theme.colors.border);
+    paint_frosted_panel(ctx, rect, height / 2.0);
     ctx.label_center(
         rect.center().x,
         rect.center().y,
@@ -1555,15 +2310,22 @@ fn paint_attach_picker(app: &App, ctx: &mut PaintCtx, size: Size) {
     ctx.scene
         .fill_rect(Rect::from_size(size), colors.window_bg.scale_alpha(0.55));
     let panel = attach_panel(size);
-    ctx.scene
-        .fill_rounded_rect(panel, ctx.theme.radius.medium, colors.card_bg);
-    ctx.scene
-        .stroke_rounded_rect(panel, ctx.theme.radius.medium, 1.0, colors.border);
+    paint_card(ctx, panel);
 
     let body = ctx.theme.typography.body.size;
     let caption = ctx.theme.typography.caption.size;
+    let tile = Rect::from_xywh(panel.x() + 14.0, panel.y() + 12.0, 28.0, 28.0);
+    ctx.scene
+        .fill_rounded_rect(tile, 9.0, colors.accent.scale_alpha(0.14));
+    paint_icon_themed(
+        ctx,
+        IconName::Attachment,
+        tile.deflate(Insets::symmetric(7.0, 7.0)),
+        colors.accent,
+        IconTheme::Monochrome,
+    );
     ctx.label_left(
-        panel.x() + 16.0,
+        panel.x() + 50.0,
         panel.y() + 20.0,
         &app.tr("Attach files"),
         body,
@@ -1572,30 +2334,43 @@ fn paint_attach_picker(app: &App, ctx: &mut PaintCtx, size: Size) {
     );
     let path = picker.dir.display().to_string();
     ctx.label_left_fit(
-        panel.x() + 16.0,
+        panel.x() + 50.0,
         panel.y() + 42.0,
         &path,
         caption,
         weight::NORMAL,
         colors.dim_text,
-        (panel.width() - 32.0).max(0.0),
+        (panel.width() - 66.0).max(0.0),
     );
 
     let list = attach_list_rect(panel);
-    ctx.scene.push_clip(list);
+    paint_inner_surface(ctx, list, ctx.theme.radius.medium);
+    ctx.scene
+        .push_clip(list.deflate(Insets::symmetric(4.0, 4.0)));
     let first = picker.scroll as usize;
     for (index, entry) in picker.entries.iter().enumerate().skip(first) {
         let y = list.y() + (index - first) as f64 * ATTACH_ROW;
         if y + ATTACH_ROW < list.y() || y > list.bottom() {
             continue;
         }
-        let row = Rect::from_xywh(list.x(), y, list.width(), ATTACH_ROW);
+        let row = Rect::from_xywh(
+            list.x() + 4.0,
+            y + 1.0,
+            list.width() - 8.0,
+            ATTACH_ROW - 2.0,
+        );
         if picker.selected == index {
+            ctx.scene.fill_rounded_rect(
+                row,
+                ctx.theme.radius.small,
+                colors.accent.scale_alpha(0.18),
+            );
+        } else if app.pointer.is_some_and(|p| row.contains(p)) {
             ctx.scene
                 .fill_rounded_rect(row, ctx.theme.radius.small, hover_fill(ctx.theme));
         }
-        let icon = Rect::from_xywh(row.x() + 6.0, row.y() + 5.0, 16.0, 16.0);
-        paint_icon(
+        let icon = Rect::from_xywh(row.x() + 8.0, row.y() + 6.0, 15.0, 15.0);
+        paint_icon_themed(
             ctx,
             if entry.is_dir {
                 IconName::Files
@@ -1608,13 +2383,14 @@ fn paint_attach_picker(app: &App, ctx: &mut PaintCtx, size: Size) {
             } else {
                 colors.dim_text
             },
+            IconTheme::Monochrome,
         );
         ctx.label_left_fit(
             row.x() + 30.0,
             row.center().y,
             &entry.name,
             caption,
-            weight::NORMAL,
+            weight::MEDIUM,
             colors.text,
             (row.width() - 38.0).max(0.0),
         );
@@ -1990,14 +2766,7 @@ fn handle_click(
             app.compose_new();
             return;
         }
-        if lay.reply_btn.contains(position) {
-            app.compose_reply();
-            return;
-        }
-        if lay.forward_btn.contains(position) {
-            app.compose_forward();
-            return;
-        }
+
         if lay.sidebar_btn.contains(position) {
             app.sidebar_visible = !app.sidebar_visible;
             return;
@@ -2118,6 +2887,56 @@ fn handle_click(
             Hit::ComposeSend => app.send_compose(),
             Hit::ComposeCancel => app.close_compose(),
             Hit::ComposeAttach => app.open_attach_picker(),
+            Hit::PrefsField(field) => {
+                app.prefs_form.field = field;
+                app.prefs_form.focus();
+                match field {
+                    PrefsField::Signature => {
+                        app.prefs_form.signature.place_cursor(
+                            rect,
+                            theme,
+                            text,
+                            position,
+                            extend_selection,
+                        );
+                    }
+                    PrefsField::SentFolder => {
+                        app.prefs_form.sent_folder.place_cursor(
+                            rect,
+                            theme,
+                            text,
+                            position,
+                            extend_selection,
+                        );
+                    }
+                    PrefsField::ArchiveFolder => {
+                        app.prefs_form.archive_folder.place_cursor(
+                            rect,
+                            theme,
+                            text,
+                            position,
+                            extend_selection,
+                        );
+                    }
+                    PrefsField::PollSeconds => {
+                        app.prefs_form.poll_seconds.place_cursor(
+                            rect,
+                            theme,
+                            text,
+                            position,
+                            extend_selection,
+                        );
+                    }
+                }
+            }
+            Hit::PrefsToggleNotifications => {
+                app.prefs_form.notifications = !app.prefs_form.notifications;
+            }
+            Hit::PrefsToggleImages => {
+                app.prefs_form.load_remote_images = !app.prefs_form.load_remote_images;
+            }
+            Hit::PrefsSave => app.save_prefs(),
+            Hit::PrefsCancel => app.cancel_prefs(),
             Hit::AccountField(field) => {
                 app.account_form.field = field;
                 app.account_form.confirm_remove = false;
@@ -2224,13 +3043,15 @@ fn handle_click(
             Hit::RetryConnect | Hit::Configure => app.open_account_settings(),
             Hit::Reply => app.compose_reply(),
             Hit::Forward => app.compose_forward(),
+            Hit::ToggleStar => app.toggle_flag(),
+            Hit::DeleteMessage => app.delete_selected(),
             Hit::LoadImages => app.load_current_images(),
         }
         return;
     }
 
     // Przeciąganie okna za pasek tytułu (dwuklik obsługuje platforma).
-    if lay.header.contains(position) && app.view != View::Account {
+    if lay.header.contains(position) && !matches!(app.view, View::Account | View::Prefs) {
         app.pending_move = true;
     }
 }
@@ -2248,8 +3069,9 @@ fn menu_action(app: &mut App, index: usize) {
         13 => app.open_account_menu(),
         14 => app.open_account_settings_new(),
         15 => app.open_account_settings(),
-        16 => app.view = View::About,
-        17 => app.pending_close = true,
+        16 => app.open_prefs(),
+        17 => app.view = View::About,
+        18 => app.pending_close = true,
         _ => {}
     }
 }
@@ -2328,14 +3150,19 @@ fn handle_key(app: &mut App, key: &KeyEvent, theme: &Theme, text: &dyn TextLayou
                 app.pending_paste = true;
                 return;
             }
-            KEY_S if app.view == View::Account => {
-                app.save_account();
+            KEY_S if matches!(app.view, View::Account | View::Prefs) => {
+                if app.view == View::Account {
+                    app.save_account();
+                } else {
+                    app.save_prefs();
+                }
                 return;
             }
             KEY_RETURN | KEY_KP_ENTER => {
                 match app.view {
                     View::Compose => app.send_compose(),
                     View::Account => app.save_account(),
+                    View::Prefs => app.save_prefs(),
                     _ => {}
                 }
                 return;
@@ -2356,7 +3183,37 @@ fn handle_key(app: &mut App, key: &KeyEvent, theme: &Theme, text: &dyn TextLayou
         }
         View::Compose => handle_compose_key(app, key, theme, text),
         View::Account => handle_account_key(app, key),
+        View::Prefs => handle_prefs_key(app, key),
         View::Mail => handle_mail_key(app, key),
+    }
+}
+
+fn handle_prefs_key(app: &mut App, key: &KeyEvent) {
+    let shift = key.modifiers.shift;
+    match key.keysym {
+        KEY_ESCAPE => app.cancel_prefs(),
+        KEY_TAB => {
+            if shift {
+                app.focus_previous();
+            } else {
+                app.focus_next();
+            }
+        }
+        KEY_BACKSPACE => app.backspace(),
+        KEY_DELETE => app.delete_forward(),
+        KEY_LEFT => app.move_cursor(-1, 0, shift),
+        KEY_RIGHT => app.move_cursor(1, 0, shift),
+        KEY_UP => {
+            app.prefs_form.field = app.prefs_form.field.previous();
+            app.prefs_form.focus();
+        }
+        KEY_DOWN => {
+            app.prefs_form.field = app.prefs_form.field.next();
+            app.prefs_form.focus();
+        }
+        KEY_HOME => app.cursor_home(shift),
+        KEY_END => app.cursor_end(shift),
+        _ => {}
     }
 }
 
@@ -2489,7 +3346,6 @@ fn handle_mail_key(app: &mut App, key: &KeyEvent) {
 mod tests {
     use super::*;
     use crate::app::App;
-    use libluna_i18n::LunaI18n;
     use libluna_render::TextEngine;
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -2507,9 +3363,9 @@ mod tests {
         let (mut app, theme) = setup();
         app.sidebar_visible = true;
         let narrow = layout(&app, Size::new(600.0, 600.0), &theme);
-        // Szuflada nad treścią: lista zaczyna się od krawędzi okna.
+        // Szuflada nad treścią: lista zaczyna się od marginesu okna.
         assert!(narrow.sidebar.is_some());
-        assert!(narrow.list.x() < 1.0);
+        assert!(narrow.list.x() <= CONTENT_MARGIN + 1.0);
         let wide = layout(&app, Size::new(1100.0, 700.0), &theme);
         assert!(wide.sidebar.is_some());
         assert!(wide.list.x() >= wide.sidebar.unwrap().width());
@@ -2606,6 +3462,49 @@ mod tests {
             &text,
         );
         assert!(app.compose.body.text().contains("Treść wklejona"));
+    }
+
+    #[test]
+    fn clicking_compose_attach_opens_file_picker() {
+        let (mut app, theme) = setup();
+        let size = Size::new(1080.0, 720.0);
+        app.compose_new();
+        click_hit(&mut app, &theme, size, Hit::ComposeAttach);
+        assert!(
+            app.attach_picker.is_some(),
+            "przycisk Dodaj załącznik powinien otwierać wybór plików"
+        );
+    }
+
+    #[test]
+    fn prefs_view_toggles_switches_and_edits_signature() {
+        let (mut app, theme) = setup();
+        let size = Size::new(1080.0, 720.0);
+        app.open_prefs();
+        let before = app.prefs_form.notifications;
+        click_hit(&mut app, &theme, size, Hit::PrefsToggleNotifications);
+        assert_eq!(app.prefs_form.notifications, !before);
+        let before = app.prefs_form.load_remote_images;
+        click_hit(&mut app, &theme, size, Hit::PrefsToggleImages);
+        assert_eq!(app.prefs_form.load_remote_images, !before);
+
+        click_hit(
+            &mut app,
+            &theme,
+            size,
+            Hit::PrefsField(PrefsField::Signature),
+        );
+        assert_eq!(app.prefs_form.field, PrefsField::Signature);
+        app.prefs_form.signature.set_text("");
+        let text = TextEngine::system();
+        handle_events(
+            &mut app,
+            &[Event::Paste("Pozdrawiam".into())],
+            size,
+            &theme,
+            &text,
+        );
+        assert_eq!(app.prefs_form.signature.text(), "Pozdrawiam");
     }
 
     #[test]

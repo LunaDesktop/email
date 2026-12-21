@@ -1,4 +1,4 @@
-//! Luna Mail — klasyczny klient poczty dla środowiska Luna.
+//! Mail — klasyczny klient poczty dla środowiska Luna.
 //!
 //! Aplikacja jest cienką warstwą nad `email-lib` (Pimalaya): IMAP odpowiada za
 //! foldery i wiadomości, SMTP za wysyłkę. Sieć działa w osobnym wątku, więc
@@ -8,10 +8,12 @@ pub mod account;
 pub mod app;
 pub mod backend;
 pub mod cli;
+pub mod demo_data;
 pub mod html;
 pub mod images;
 pub mod model;
 pub mod notify;
+pub mod prefs;
 pub mod rich;
 pub mod ui;
 
@@ -24,6 +26,20 @@ use std::time::{Duration, Instant};
 
 use backend::{Command, MailWorker, Reply};
 use model::FolderKind;
+use prefs::MailPrefs;
+
+/// Wybiera procesowy provider TLS dla `rustls`.
+///
+/// `email-lib` włącza `ring`, a `ureq` dodatkowo `aws-lc-rs`; przy obu
+/// feature'ach `rustls` nie potrafi sam wybrać providera i panikuje przy
+/// pierwszym połączeniu IMAP/SMTP. Wybieramy `aws-lc-rs` jawnie, raz na proces.
+pub fn install_crypto_provider() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    });
+}
 
 /// Binarka `luna-email`.
 pub fn run_email() -> Result<(), Box<dyn Error>> {
@@ -60,13 +76,19 @@ pub fn run_daemon() -> Result<(), Box<dyn Error>> {
     let i18n = Rc::new(RefCell::new(crate::i18n::from_config()));
     let worker = MailWorker::spawn_with_i18n(account, None, &i18n);
     worker.send(Command::Connect);
+    let mut prefs = MailPrefs::load();
+    let mut prefs_checked = Instant::now();
 
     let mut inbox: Option<String> = None;
     let mut baseline: Option<HashSet<String>> = None;
-    let mut last_check = Instant::now() - app::POLL_INTERVAL;
+    let mut last_check = Instant::now() - prefs.poll_interval();
     let mut last_connect = Instant::now();
 
     loop {
+        if prefs_checked.elapsed() >= Duration::from_secs(2) {
+            prefs = MailPrefs::load();
+            prefs_checked = Instant::now();
+        }
         for reply in worker.drain() {
             match reply {
                 Reply::Folders(folders) => {
@@ -76,7 +98,7 @@ pub fn run_daemon() -> Result<(), Box<dyn Error>> {
                         .map(|folder| folder.name.clone());
                     // Pierwsze sprawdzenie tylko ustala bazę — bez toasta.
                     baseline = None;
-                    last_check = Instant::now() - app::POLL_INTERVAL;
+                    last_check = Instant::now() - prefs.poll_interval();
                 }
                 Reply::NewMail { items, .. } => {
                     let ids: HashSet<String> = items.iter().map(|item| item.id.clone()).collect();
@@ -86,11 +108,13 @@ pub fn run_daemon() -> Result<(), Box<dyn Error>> {
                             .filter(|message| !previous.contains(&message.id))
                             .collect();
                         if let Some(newest) = fresh.iter().max_by_key(|message| message.date) {
-                            notify::new_mail(
-                                fresh.len(),
-                                Some((newest.sender(), newest.subject.as_str())),
-                                &i18n.borrow(),
-                            );
+                            if prefs.notifications {
+                                notify::new_mail(
+                                    fresh.len(),
+                                    Some((newest.sender(), newest.subject.as_str())),
+                                    &i18n.borrow(),
+                                );
+                            }
                         }
                     }
                 }
@@ -103,7 +127,7 @@ pub fn run_daemon() -> Result<(), Box<dyn Error>> {
         }
 
         if let Some(folder) = &inbox {
-            if last_check.elapsed() >= app::POLL_INTERVAL {
+            if last_check.elapsed() >= prefs.poll_interval() {
                 worker.send(Command::CheckNew {
                     folder: folder.clone(),
                 });

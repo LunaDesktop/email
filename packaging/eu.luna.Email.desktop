@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
-Name=Luna Mail
-Name[pl]=Luna Mail
-Name[de]=Luna Mail
+Name=Mail
+Name[pl]=Mail
+Name[de]=Mail
 Comment=Classic mail client (IMAP/SMTP)
 Comment[pl]=Klasyczny klient poczty (IMAP/SMTP)
 Comment[de]=Klassischer Mail-Client (IMAP/SMTP)

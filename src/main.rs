@@ -3,6 +3,7 @@
 use std::error::Error;
 
 fn main() -> Result<(), Box<dyn Error>> {
+    luna_email::install_crypto_provider();
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Tryb tła: bez okna, tylko sprawdzanie skrzynki i powiadomienia.
     //
