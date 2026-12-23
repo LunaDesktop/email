@@ -147,7 +147,7 @@ dependencies = [
  "futures-lite",
  "parking",
  "polling",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "slab",
  "windows-sys 0.101.0",
 ]
@@ -178,7 +178,7 @@ dependencies = [
  "cfg-if",
  "event-listener",
  "futures-lite",
- "rustix 1.1.6",
+ "rustix 1.1.7",
 ]
 
 [[package]]
@@ -204,7 +204,7 @@ dependencies = [
  "cfg-if",
  "futures-core",
  "futures-io",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "signal-hook-registry",
  "slab",
  "windows-sys 0.101.0",
@@ -1060,7 +1060,7 @@ dependencies = [
  "regex",
  "secret-lib",
  "shellexpand-utils",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tokio-rustls 0.26.6",
  "tracing",
@@ -1739,7 +1739,7 @@ dependencies = [
  "rip-starttls",
  "rustls-platform-verifier 0.6.2",
  "sha2",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tokio-rustls 0.26.6",
  "tracing",
@@ -1767,7 +1767,7 @@ checksum = "d88dafacf7bec8e7f4baad4518232144beadfa9b4ea3de4911f879ce74b7316a"
 dependencies = [
  "bytes",
  "imap-codec",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tokio-rustls 0.26.6",
  "tracing",
@@ -1784,7 +1784,7 @@ dependencies = [
  "bounded-static-derive",
  "chrono",
  "rand 0.10.5",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -1860,7 +1860,7 @@ dependencies = [
  "jni-sys 0.4.1",
  "log",
  "simd_cesu8",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "windows-link 0.100.0",
 ]
 
@@ -1967,7 +1967,7 @@ checksum = "ec5f40cf9f03fc57cc1fd38378559b416ba1c525158cdb093f7a5cedabf10940"
 dependencies = [
  "keyring",
  "once_cell",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tracing",
 ]
@@ -2010,17 +2010,17 @@ dependencies = [
 [[package]]
 name = "libluna-core"
 version = "0.5.0"
-source = "git+https://github.com/LunaDesktop/libLuna.git#c5e89076c7772e387384c7ff0a08b3b9ad934e10"
+source = "git+https://github.com/LunaDesktop/libLuna.git#a69fe0dd587105f3beeed49fc7bd50531e2ec5a4"
 
 [[package]]
 name = "libluna-i18n"
 version = "0.5.0"
-source = "git+https://github.com/LunaDesktop/libLuna.git#c5e89076c7772e387384c7ff0a08b3b9ad934e10"
+source = "git+https://github.com/LunaDesktop/libLuna.git#a69fe0dd587105f3beeed49fc7bd50531e2ec5a4"
 
 [[package]]
 name = "libluna-platform"
 version = "0.5.0"
-source = "git+https://github.com/LunaDesktop/libLuna.git#c5e89076c7772e387384c7ff0a08b3b9ad934e10"
+source = "git+https://github.com/LunaDesktop/libLuna.git#a69fe0dd587105f3beeed49fc7bd50531e2ec5a4"
 dependencies = [
  "calloop",
  "libc",
@@ -2033,7 +2033,7 @@ dependencies = [
 [[package]]
 name = "libluna-render"
 version = "0.5.0"
-source = "git+https://github.com/LunaDesktop/libLuna.git#c5e89076c7772e387384c7ff0a08b3b9ad934e10"
+source = "git+https://github.com/LunaDesktop/libLuna.git#a69fe0dd587105f3beeed49fc7bd50531e2ec5a4"
 dependencies = [
  "fontdue",
  "libluna-core",
@@ -2045,7 +2045,7 @@ dependencies = [
 [[package]]
 name = "libluna-widgets"
 version = "0.5.0"
-source = "git+https://github.com/LunaDesktop/libLuna.git#c5e89076c7772e387384c7ff0a08b3b9ad934e10"
+source = "git+https://github.com/LunaDesktop/libLuna.git#a69fe0dd587105f3beeed49fc7bd50531e2ec5a4"
 dependencies = [
  "libluna-core",
  "libluna-render",
@@ -2150,7 +2150,7 @@ dependencies = [
 [[package]]
 name = "luna-i18n"
 version = "0.5.0"
-source = "git+https://github.com/LunaDesktop/luna-i18n.git#cede3db7b3f3ac62cfafd0b641dbe2918a9d68d6"
+source = "git+https://github.com/LunaDesktop/luna-i18n.git#1c9bd9e2d31823488b4b0a86aaaef0bb4799dcf0"
 dependencies = [
  "libluna-i18n",
 ]
@@ -2158,7 +2158,7 @@ dependencies = [
 [[package]]
 name = "luna-text"
 version = "0.5.0"
-source = "git+https://github.com/LunaDesktop/libLuna.git#c5e89076c7772e387384c7ff0a08b3b9ad934e10"
+source = "git+https://github.com/LunaDesktop/libLuna.git#a69fe0dd587105f3beeed49fc7bd50531e2ec5a4"
 dependencies = [
  "harfrust",
  "read-fonts",
@@ -2313,7 +2313,7 @@ dependencies = [
  "process-lib",
  "secret-lib",
  "shellexpand-utils",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tracing",
  "tree_magic_mini",
 ]
@@ -2793,7 +2793,7 @@ dependencies = [
  "concurrent-queue",
  "hermit-abi",
  "pin-project-lite",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "windows-sys 0.101.0",
 ]
 
@@ -3016,7 +3016,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60dc65c0ff1a7ae1294b0c67b9f14baf70b644404010370171787bfac1038fc0"
 dependencies = [
  "libredox",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -3187,15 +3187,15 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.6"
+version = "1.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
+checksum = "78fc28619c8989d5a51b5e9d2aa50debdfbb0ede0659b117f31a1bf800072f51"
 dependencies = [
  "bitflags 2.13.2",
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -3818,7 +3818,7 @@ dependencies = [
  "fastrand",
  "getrandom 0.4.4",
  "once_cell",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "windows-sys 0.61.2",
 ]
 
@@ -3833,11 +3833,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.21"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+checksum = "c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6"
 dependencies = [
- "thiserror-impl 2.0.21",
+ "thiserror-impl 2.0.24",
 ]
 
 [[package]]
@@ -3853,9 +3853,9 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.21"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+checksum = "a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4203,9 +4203,9 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "uuid"
-version = "1.29.3"
+version = "1.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
+checksum = "22fba122fa19a06b197404c06a270ca3f71336b6be37e3caacbb1f8060bd844b"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
@@ -4287,7 +4287,7 @@ checksum = "38a91b4eaddff87b1cd1074985e3713da4af2c49742d1b356b2c01670a67a078"
 dependencies = [
  "cc",
  "downcast-rs",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "smallvec",
  "wayland-sys",
 ]
@@ -4299,7 +4299,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3c36a0f861ad76d0901f2800b46321410d9f73f2ea88aac0650d86c32688073"
 dependencies = [
  "bitflags 2.13.2",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "wayland-backend",
  "wayland-scanner",
 ]
@@ -4321,7 +4321,7 @@ version = "0.31.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4a52d18780be9b1314328a3de5f930b73d2200112e3849ca6cb11822793fb34d"
 dependencies = [
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "wayland-client",
  "xcursor",
 ]
@@ -4991,7 +4991,7 @@ dependencies = [
  "hex",
  "libc",
  "ordered-stream",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "serde",
  "serde_repr",
  "tracing",
