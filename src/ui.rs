@@ -3704,7 +3704,7 @@ mod tests {
         let row_center = app
             .hits
             .iter()
-            .find_map(|(hit, rect)| (*hit == Hit::Message(1)).then(|| rect.center()))
+            .find_map(|(hit, rect)| (*hit == Hit::Message(0)).then(|| rect.center()))
             .expect("wiersz wiadomości");
         let event = Event::PointerButton(libluna_core::PointerEvent {
             position: row_center,
@@ -3714,7 +3714,7 @@ mod tests {
         });
         handle_events(&mut app, &[event], size, &theme, &text);
         assert!(app.context_menu_pos.is_some());
-        assert_eq!(app.selected, 1);
+        assert_eq!(app.selected, 0);
     }
 
     #[test]

@@ -135,13 +135,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_demo_uses_gamindese_instead_of_marta() {
+    fn builtin_demo_is_a_single_lorem_ipsum_message() {
         let data = DemoData::builtin();
-        assert_eq!(data.field("demo-2", "from_name"), "Gamindese");
-        assert_eq!(data.field("demo-2", "from_addr"), "gamindese@example.org");
-        assert!(data.field("demo-2", "body").contains("Gamindese"));
-        assert!(!data.values.values().any(|value| value.contains("Marta")));
-        assert!(!data.values.values().any(|value| value.contains("marta")));
+        assert_eq!(data.field("demo-1", "from_name"), "Lorem Ipsum");
+        assert_eq!(data.field("demo-1", "from_addr"), "lorem@example.org");
+        assert_eq!(data.field("demo-1", "subject"), "Lorem Ipsum");
+        assert!(data
+            .field("demo-1", "body")
+            .to_lowercase()
+            .contains("lorem ipsum"));
+        for id in [
+            "demo-2", "demo-3", "demo-4", "demo-5", "sent-1", "trash-1", "arch-1",
+        ] {
+            assert!(
+                data.field(id, "subject").is_empty(),
+                "{id} nie powinno być w demo"
+            );
+        }
     }
 
     #[test]
@@ -155,7 +165,7 @@ mod tests {
         assert_eq!(data.field("demo-1", "subject"), "Nasze wydanie");
         assert_eq!(data.field("demo-1", "body"), "Pierwsza linia\nDruga linia");
         assert!(!old_subject.is_empty());
-        assert_eq!(data.field("demo-4", "from_name"), "Poczta Polska");
+        assert_eq!(data.field("demo-4", "from_name"), "");
     }
 
     #[test]

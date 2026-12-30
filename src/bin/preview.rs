@@ -41,19 +41,14 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut compose = demo(&i18n);
     compose.compose_new();
-    compose
-        .compose
-        .to
-        .set_text("gamindese@example.org, zespol@paganlinux.org");
-    compose
-        .compose
-        .subject
-        .set_text("Re: Projekt graficzny na piątek");
+    compose.compose.to.set_text("lorem@example.org");
+    compose.compose.subject.set_text("Re: Lorem Ipsum");
     compose.compose.body.set_text(
-        "Cześć Gamindese,\n\nprojekt wygląda świetnie — wariant ciemny jest dużo lepszy. \
-         Wysyłam uwagi do ikon w załączniku. Podoba mi się też nowy układ listy \
-         wiadomości: jest czytelniejszy niż poprzedni, a kolumny nie uciekają za \
-         krawędź okna nawet przy długich tematach.\n\nDzięki!",
+        "Lorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod \
+         tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, \
+         quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo \
+         consequat.\n\nDuis aute irure dolor in reprehenderit in voluptate velit esse \
+         cillum dolore eu fugiat nulla pariatur.",
     );
     compose.compose.field = ComposeField::Body;
     compose.compose.focus();
@@ -121,7 +116,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut narrow = demo(&i18n);
     narrow.sidebar_visible = false;
-    narrow.selected = 1;
+    narrow.selected = 0;
     save(&mut narrow, NARROW, &dark, &text, "email-narrow.png")?;
 
     Ok(())

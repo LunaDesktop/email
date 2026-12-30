@@ -2009,15 +2009,15 @@ dependencies = [
 
 [[package]]
 name = "libluna-core"
-version = "0.5.0"
+version = "0.5.1"
 
 [[package]]
 name = "libluna-i18n"
-version = "0.5.0"
+version = "0.5.1"
 
 [[package]]
 name = "libluna-platform"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "calloop",
  "libc",
@@ -2029,7 +2029,7 @@ dependencies = [
 
 [[package]]
 name = "libluna-render"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "fontdue",
  "libluna-core",
@@ -2040,7 +2040,7 @@ dependencies = [
 
 [[package]]
 name = "libluna-widgets"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "libluna-core",
  "libluna-render",
@@ -2123,7 +2123,7 @@ dependencies = [
 
 [[package]]
 name = "luna-email"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "email-lib",
  "jpeg-decoder",
@@ -2144,14 +2144,14 @@ dependencies = [
 
 [[package]]
 name = "luna-i18n"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "libluna-i18n",
 ]
 
 [[package]]
 name = "luna-text"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "harfrust",
  "read-fonts",

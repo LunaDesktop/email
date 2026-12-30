@@ -2716,7 +2716,7 @@ impl App {
             FolderInfo {
                 name: self.tr("Inbox").to_owned(),
                 kind: FolderKind::Inbox,
-                unread: 3,
+                unread: 1,
                 total: 0,
             },
             FolderInfo {
@@ -3096,102 +3096,42 @@ fn demo_message(
 }
 
 fn demo_inbox(now: i64, data: &DemoData) -> Vec<MessageSummary> {
-    vec![
-        demo_message("demo-1", data, now - 12 * 60, false, true, false),
-        demo_message("demo-2", data, now - 3 * 3_600, false, false, true),
-        demo_message("demo-3", data, now - 6 * 3_600, false, false, false),
-        demo_message("demo-4", data, now - 22 * 3_600, true, false, false),
-        demo_message("demo-5", data, now - 2 * 86_400, true, false, false),
-        demo_message("demo-6", data, now - 4 * 86_400, true, true, false),
-        demo_message("demo-7", data, now - 9 * 86_400, true, false, true),
-    ]
+    vec![demo_message(
+        "demo-1",
+        data,
+        now - 12 * 60,
+        false,
+        false,
+        false,
+    )]
 }
 
-fn demo_starred(now: i64, data: &DemoData) -> Vec<MessageSummary> {
-    let mut items = demo_inbox(now, data);
-    items.retain(|item| item.flagged);
-    items
+fn demo_starred(_now: i64, _data: &DemoData) -> Vec<MessageSummary> {
+    Vec::new()
 }
 
-fn demo_sent(now: i64, data: &DemoData) -> Vec<MessageSummary> {
-    vec![
-        demo_message("sent-1", data, now - 2 * 3_600, true, false, true),
-        demo_message("sent-2", data, now - 8 * 86_400, true, false, false),
-    ]
+fn demo_sent(_now: i64, _data: &DemoData) -> Vec<MessageSummary> {
+    Vec::new()
 }
 
 fn demo_drafts(_now: i64) -> Vec<MessageSummary> {
     Vec::new()
 }
 
-fn demo_trash(now: i64, data: &DemoData) -> Vec<MessageSummary> {
-    vec![demo_message(
-        "trash-1",
-        data,
-        now - 3 * 86_400,
-        true,
-        false,
-        false,
-    )]
+fn demo_trash(_now: i64, _data: &DemoData) -> Vec<MessageSummary> {
+    Vec::new()
 }
 
-fn demo_archive(now: i64, data: &DemoData) -> Vec<MessageSummary> {
-    vec![demo_message(
-        "arch-1",
-        data,
-        now - 40 * 86_400,
-        true,
-        false,
-        true,
-    )]
+fn demo_archive(_now: i64, _data: &DemoData) -> Vec<MessageSummary> {
+    Vec::new()
 }
 
-fn demo_body(id: &str, now: i64, data: &DemoData) -> Option<MessageBody> {
-    let mut document = None;
-    let text = if id == "demo-3" {
-        if let Some(custom) = data.get("demo-3.body") {
-            custom.to_owned()
-        } else {
-            let parsed = crate::html::parse_html(
-                "<h3>Nowy pull request w repozytorium luna</h3>\
-                 <p><b>#128</b> — klient poczty na bazie email-lib</p>\
-                 <table>\n\
-                 <tr><th>Element</th><th>Status</th></tr>\n\
-                 <tr><td>IMAP: foldery, lista wiadomości, podgląd</td><td>gotowe</td></tr>\n\
-                 <tr><td>SMTP: wysyłka i kopia w „Wysłanych”</td><td>gotowe</td></tr>\n\
-                 <tr><td>Załączniki i tryb demo</td><td>gotowe</td></tr>\n\
-                 </table>\
-                 <p><a href=\"https://github.com/LunaDesktop/luna/pull/128\">Zobacz zmiany na GitHubie</a></p>",
-            );
-            let text = parsed.to_text();
-            document = Some(parsed);
-            text
-        }
-    } else {
-        data.get(&format!("{id}.body"))?.to_owned()
-    };
-    let attachments = if id == "demo-2" {
-        vec![AttachmentInfo {
-            name: "projekt-luna.png".to_owned(),
-            mime: "image/png".to_owned(),
-            size: 184_320,
-            data: Vec::new(),
-        }]
-    } else if id == "demo-1" {
-        vec![AttachmentInfo {
-            name: "changelog-7.3.4.txt".to_owned(),
-            mime: "text/plain".to_owned(),
-            size: 4_096,
-            data: Vec::new(),
-        }]
-    } else {
-        Vec::new()
-    };
-    let _ = now;
+fn demo_body(id: &str, _now: i64, data: &DemoData) -> Option<MessageBody> {
+    let text = data.get(&format!("{id}.body"))?.to_owned();
     Some(MessageBody {
         text,
-        document,
-        attachments,
+        document: None,
+        attachments: Vec::new(),
     })
 }
 
@@ -3279,24 +3219,26 @@ mod tests {
     #[test]
     fn search_filters_by_sender_subject_and_snippet() {
         let mut app = app_with_demo();
-        app.search.set_text("gamindese");
+        app.search.set_text("lorem");
         app.recompute();
         assert_eq!(app.visible.len(), 1);
-        assert_eq!(app.messages[app.visible[0]].from_name, "Gamindese");
-        app.search.set_text("pull request");
+        assert_eq!(app.messages[app.visible[0]].from_name, "Lorem Ipsum");
+        app.search.set_text("nie ma takiej wiadomości");
         app.recompute();
-        assert_eq!(app.visible.len(), 1);
+        assert!(app.visible.is_empty());
         app.search.clear();
         app.recompute();
-        assert!(app.visible.len() >= 5);
+        assert_eq!(app.visible.len(), 1);
     }
 
     #[test]
     fn selecting_a_message_updates_preview_and_marks_it_read() {
         let mut app = app_with_demo();
-        app.select(1);
+        app.messages[0].seen = false;
+        app.open_id = None;
+        app.select(0);
         assert!(app.open_body.is_some());
-        assert!(app.messages[app.visible[1]].seen);
+        assert!(app.messages[app.visible[0]].seen);
     }
 
     #[test]
@@ -3304,7 +3246,7 @@ mod tests {
         let mut app = app_with_demo();
         app.select_folder(2); // Wysłane
         assert_eq!(app.folder_kind(), FolderKind::Sent);
-        assert_eq!(app.messages.len(), 2);
+        assert!(app.messages.is_empty());
     }
 
     #[test]
@@ -3313,7 +3255,7 @@ mod tests {
         app.select(0);
         app.compose_reply();
         assert_eq!(app.view, View::Compose);
-        assert_eq!(app.compose.to.text(), "zespol@paganlinux.org");
+        assert_eq!(app.compose.to.text(), "lorem@example.org");
         assert!(app.compose.subject.text().starts_with("Re:"));
         assert!(app.compose.body.text().contains("> "));
     }
@@ -3523,8 +3465,15 @@ mod tests {
     fn trash_menu_offers_restore_and_restores_the_message() {
         let mut app = app_with_demo();
         app.select_folder(5); // Kosz (kolejność folderów demo)
-        assert!(app.messages.iter().any(|message| message.id == "trash-1"));
-        app.select(0);
+        assert!(app.messages.is_empty());
+        app.messages.push(MessageSummary {
+            id: "trash-1".to_owned(),
+            subject: "Lorem Ipsum".to_owned(),
+            seen: true,
+            ..MessageSummary::default()
+        });
+        app.visible = vec![0];
+        app.selected = 0;
         app.open_message_menu(Point::new(50.0, 50.0));
         let restore_label = app.tr("Restore from trash");
         let restore_index = app
@@ -3629,9 +3578,9 @@ mod tests {
     #[test]
     fn demo_data_layer_overrides_demo_mail_and_body() {
         let mut app = app_with_demo();
-        assert_eq!(app.demo_data.field("demo-2", "from_name"), "Gamindese");
+        assert_eq!(app.demo_data.field("demo-1", "from_name"), "Lorem Ipsum");
         app.demo_data.overlay(
-            "demo-1.from_name = Zespół Testowy\ndemo-1.subject = Wiadomość testowa\ndemo-1.body = Treść z pliku\ndemo-3.body = Prosty tekst",
+            "demo-1.from_name = Zespół Testowy\ndemo-1.subject = Wiadomość testowa\ndemo-1.body = Treść z pliku",
         );
         app.load_demo_messages();
         let first = app
@@ -3644,9 +3593,6 @@ mod tests {
         let folder = app.folder_name();
         let body = app.cache.get(&format!("{folder}/demo-1")).unwrap();
         assert_eq!(body.text, "Treść z pliku");
-        let custom = app.cache.get(&format!("{folder}/demo-3")).unwrap();
-        assert_eq!(custom.text, "Prosty tekst");
-        assert!(custom.document.is_none());
     }
 
     #[test]
