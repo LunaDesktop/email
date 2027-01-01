@@ -13,7 +13,7 @@ use libluna_core::{
 };
 use libluna_render::{Scene, TextLayout};
 use libluna_widgets::{
-    edge_scrollbar_viewport, glass, hover_fill, paint_frosted_panel, paint_icon, paint_icon_themed,
+    edge_scrollbar_viewport, glass, hover_fill, paint_frosted_panel, paint_icon_themed,
     paint_inner_surface, paint_overlay_scrollbar, scrollbar_hover_at, sidebar_icon, wrap_text,
     Avatar, Button, ButtonVariant, ControlsSide, HeaderBar, IconName, PaintCtx, Switch,
     WindowControl,
@@ -895,7 +895,7 @@ fn paint_list(app: &mut App, ctx: &mut PaintCtx, lay: &Layout) {
             let rect = Rect::from_xywh(icon_right - 14.0, pill.y() + 32.0, 14.0, 14.0);
             paint_icon_themed(
                 ctx,
-                IconName::Document,
+                IconName::Attachment,
                 rect,
                 colors.dim_text,
                 IconTheme::Monochrome,
@@ -904,7 +904,7 @@ fn paint_list(app: &mut App, ctx: &mut PaintCtx, lay: &Layout) {
         }
         if message.flagged {
             let rect = Rect::from_xywh(icon_right - 14.0, pill.y() + 32.0, 14.0, 14.0);
-            paint_icon(ctx, IconName::Star, rect, colors.warning);
+            paint_icon_themed(ctx, IconName::Star, rect, colors.warning, IconTheme::Monochrome);
             icon_right -= 18.0;
         }
 
@@ -960,7 +960,7 @@ fn paint_list(app: &mut App, ctx: &mut PaintCtx, lay: &Layout) {
                 if progress > 0.35 {
                     let icon_rect =
                         Rect::from_xywh(area.center().x - 8.0, area.center().y - 8.0, 16.0, 16.0);
-                    paint_icon(ctx, icon, icon_rect, Color::WHITE);
+                    paint_icon_themed(ctx, icon, icon_rect, Color::WHITE, IconTheme::Monochrome);
                 }
             }
         }
@@ -1025,10 +1025,11 @@ fn paint_preview(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, _size: Size) {
         );
         if app.demo {
             let label = app.tr("Configure an account to use real mail");
-            let button = Button::new(label).variant(ButtonVariant::Suggested);
+            let mut button = Button::new(label).variant(ButtonVariant::Suggested);
             let w = button.width(ctx.text, ctx.theme);
             let h = button.height(ctx.theme);
             let rect = Rect::from_xywh(center.x - w / 2.0, center.y + 52.0, w, h);
+            button.set_hovered(is_hovered(app, rect));
             button.paint(ctx, rect);
             app.hits.push((Hit::Configure, rect));
         }
@@ -1673,15 +1674,15 @@ fn paint_compose(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, size: Size) {
     }
 
     // Przyciski.
-    let send = Button::new(if app.compose.sending {
+    let mut send = Button::new(if app.compose.sending {
         app.tr("Sending…")
     } else {
         app.tr("Send")
     })
     .variant(ButtonVariant::Suggested)
     .enabled(!app.compose.sending);
-    let cancel = Button::new(app.tr("Cancel"));
-    let attach = Button::new(app.tr("Attach"));
+    let mut cancel = Button::new(app.tr("Cancel"));
+    let mut attach = Button::new(app.tr("Attach"));
     let y = inner.bottom() - buttons_h;
     let send_w = send.width(ctx.text, ctx.theme);
     let cancel_w = cancel.width(ctx.text, ctx.theme);
@@ -1689,6 +1690,9 @@ fn paint_compose(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, size: Size) {
     let send_rect = Rect::from_xywh(inner.right() - send_w, y, send_w, buttons_h);
     let cancel_rect = Rect::from_xywh(send_rect.x() - 8.0 - cancel_w, y, cancel_w, buttons_h);
     let attach_rect = Rect::from_xywh(inner.x(), y, attach_w, buttons_h);
+    attach.set_hovered(is_hovered(app, attach_rect));
+    cancel.set_hovered(is_hovered(app, cancel_rect));
+    send.set_hovered(is_hovered(app, send_rect));
     attach.paint(ctx, attach_rect);
     cancel.paint(ctx, cancel_rect);
     send.paint(ctx, send_rect);
@@ -1888,9 +1892,9 @@ fn paint_account(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, size: Size) {
 
     let buttons_h = theme.metrics.button.height;
     let y = inner.bottom() - buttons_h;
-    let save = Button::new(app.tr("Save")).variant(ButtonVariant::Suggested);
-    let cancel = Button::new(app.tr("Cancel"));
-    let detect = Button::new(app.tr("Detect settings"));
+    let mut save = Button::new(app.tr("Save")).variant(ButtonVariant::Suggested);
+    let mut cancel = Button::new(app.tr("Cancel"));
+    let mut detect = Button::new(app.tr("Detect settings"));
     let save_w = save.width(ctx.text, ctx.theme);
     let cancel_w = cancel.width(ctx.text, ctx.theme);
     let detect_w = detect.width(ctx.text, ctx.theme);
@@ -1899,7 +1903,7 @@ fn paint_account(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, size: Size) {
 
     let mut left = inner.x();
     if app.store.active_account().is_some() {
-        let remove = Button::new(if app.account_form.confirm_remove {
+        let mut remove = Button::new(if app.account_form.confirm_remove {
             app.tr("Confirm removal")
         } else {
             app.tr("Remove account")
@@ -1907,12 +1911,16 @@ fn paint_account(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, size: Size) {
         .variant(ButtonVariant::Destructive);
         let remove_w = remove.width(ctx.text, ctx.theme);
         let remove_rect = Rect::from_xywh(left, y, remove_w, buttons_h);
+        remove.set_hovered(is_hovered(app, remove_rect));
         remove.paint(ctx, remove_rect);
         app.hits.push((Hit::AccountRemove, remove_rect));
         left = remove_rect.right() + 8.0;
     }
 
     let detect_rect = Rect::from_xywh(left, y, detect_w, buttons_h);
+    detect.set_hovered(is_hovered(app, detect_rect));
+    cancel.set_hovered(is_hovered(app, cancel_rect));
+    save.set_hovered(is_hovered(app, save_rect));
     detect.paint(ctx, detect_rect);
     cancel.paint(ctx, cancel_rect);
     save.paint(ctx, save_rect);
@@ -2142,12 +2150,14 @@ fn paint_prefs(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, size: Size) {
 
     let buttons_h = theme.metrics.button.height;
     let by = inner.bottom() - buttons_h;
-    let save = Button::new(app.tr("Save")).variant(ButtonVariant::Suggested);
-    let cancel = Button::new(app.tr("Cancel"));
+    let mut save = Button::new(app.tr("Save")).variant(ButtonVariant::Suggested);
+    let mut cancel = Button::new(app.tr("Cancel"));
     let save_w = save.width(ctx.text, ctx.theme);
     let cancel_w = cancel.width(ctx.text, ctx.theme);
     let save_rect = Rect::from_xywh(inner.right() - save_w, by, save_w, buttons_h);
     let cancel_rect = Rect::from_xywh(save_rect.x() - 8.0 - cancel_w, by, cancel_w, buttons_h);
+    cancel.set_hovered(is_hovered(app, cancel_rect));
+    save.set_hovered(is_hovered(app, save_rect));
     cancel.paint(ctx, cancel_rect);
     save.paint(ctx, save_rect);
     app.hits.push((Hit::PrefsCancel, cancel_rect));
@@ -2219,10 +2229,11 @@ fn paint_about(app: &mut App, ctx: &mut PaintCtx, lay: &Layout, size: Size) {
         colors.accent,
     );
 
-    let close = Button::new(app.tr("Close dialog")).variant(ButtonVariant::Suggested);
+    let mut close = Button::new(app.tr("Close dialog")).variant(ButtonVariant::Suggested);
     let w = close.width(ctx.text, ctx.theme);
     let h = close.height(ctx.theme);
     let rect = Rect::from_xywh(center.x - w / 2.0, card.bottom() - h - 20.0, w, h);
+    close.set_hovered(is_hovered(app, rect));
     close.paint(ctx, rect);
     app.hits.push((Hit::AboutClose, rect));
 }
@@ -2522,6 +2533,11 @@ pub fn handle_events(
                     let panel = menu_panel(app, lay.menu_btn, size, theme, text);
                     app.menu.hover_at(panel, Some(*position), theme);
                 }
+                if app.account_menu_open {
+                    if let Some(panel) = account_menu_panel(app, &lay, size, theme, text) {
+                        app.account_menu.hover_at(panel, Some(*position), theme);
+                    }
+                }
                 if let Some(panel) = context_menu_panel(app, size, theme, text) {
                     app.context_menu.hover_at(panel, Some(*position), theme);
                 }
@@ -2530,6 +2546,7 @@ pub fn handle_events(
                 app.pointer = None;
                 app.controls_hover = None;
                 app.menu.set_hovered(None);
+                app.account_menu.set_hovered(None);
                 app.context_menu.set_hovered(None);
             }
             Event::PointerButton(button)

@@ -9,10 +9,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use libluna_core::style::weight;
-use libluna_core::{Rect, Theme};
+use libluna_core::{IconTheme, Rect, Theme};
 use libluna_i18n::LunaI18n;
 use libluna_render::{ImageData, TextLayout};
-use libluna_widgets::{paint_icon, IconName, PaintCtx};
+use libluna_widgets::{paint_icon_themed, IconName, PaintCtx};
 
 use crate::html::{Block, ImageBlock, Inline, RichDocument, Table};
 
@@ -233,7 +233,13 @@ impl RichLayout {
                         ctx.scene.stroke_rounded_rect(rect, 4.0, 1.0, colors.border);
                         let icon =
                             Rect::from_xywh(rect.x() + 10.0, rect.center().y - 8.0, 16.0, 16.0);
-                        paint_icon(ctx, IconName::ImageOff, icon, colors.dim_text);
+                        paint_icon_themed(
+                            ctx,
+                            IconName::ImageOff,
+                            icon,
+                            colors.dim_text,
+                            IconTheme::Monochrome,
+                        );
                         let label = if alt.trim().is_empty() {
                             self.image_fallback.clone()
                         } else {
